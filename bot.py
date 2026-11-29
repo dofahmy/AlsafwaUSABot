@@ -4,7 +4,7 @@ from datetime import datetime, timezone
 from sqlalchemy import select
 from common import (Session, CustomerInfo, BLOCK_MARKS, mark_blocked, unmark_blocked, blocked_ids, Customer, Request, Event, Delivery, HistoricalDelivery, PremarketPost, queue_recent_closed,
                     grant, active, utcnow, Credit, credit, eligible, start_trial, add_credits, has_purchased, TRIAL_WINS, PACKAGE_SIZE,
-                    TrialPhone, CreditLedger)
+                    TrialPhone, CreditLedger, ExpertRequest)
 from telegram_api import call,send,send_photo,send_document,send_markup
 LOG=logging.getLogger('rajih.bot')
 logging.basicConfig(level=logging.INFO)
@@ -69,10 +69,12 @@ def send_buy(uid):
     price=os.getenv('PACKAGE_PRICE','50')
     send(uid,f'💳 باقة {PACKAGE_SIZE} توصيات — {price} دولار\nيمكنك شراء أكثر من باقة، ويُضاف رصيدها تلقائيًا بعد الدفع.\n'
              'اضغط الزر التالي لإتمام الدفع بأمان عبر Whop.',[[{'text':'💳 ادفع الآن','url':url}]])
+EXPERT_BTN={'text':'🧑‍💼 طلب متابعة مع خبير','callback_data':'expert'}
 MAIN_MENU=[[{'text':'☀️ نظرة قبل الافتتاح','callback_data':'pre'}],
            [{'text':'📈 توصياتي اليوم','callback_data':'today'}, {'text':'📊 نتائج توصياتي','callback_data':'mine'}],
            [SUBSCRIBE_BTN],
            [{'text':'👤 حسابي','callback_data':'account'}],
+           [EXPERT_BTN],
            [{'text':'🎧 خدمة العملاء','callback_data':'contact'}]]
 
 # قائمة الأوامر (زرار Menu جنب خانة الكتابة) — بتتسجل في تيليجرام أول ما البوت يشتغل
@@ -83,6 +85,7 @@ BOT_COMMANDS=[
     {'command':'mine','description':'نتائج توصياتي هذا الشهر'},
     {'command':'subscribe','description':'الاشتراك الآن'},
     {'command':'account','description':'بيانات اشتراكي'},
+    {'command':'expert','description':'طلب متابعة مع خبير'},
     {'command':'contact','description':'خدمة العملاء'},
 ]
 SUPPORT_USERNAME=os.getenv('SUPPORT_USERNAME','').lstrip('@')
@@ -150,6 +153,8 @@ def info(tid):
         d={'name':' '.join(x for x in ((ci.first_name if ci else None),(ci.last_name if ci else None)) if x),
            'lang':ci.lang if ci else None,'premium':ci.premium if ci else None,'phone':ci.phone if ci else None,
            'bio':ci.bio if ci else None,'username':(c.username if c else '') or ''}
+        d['whatsapp']=db.scalar(select(ExpertRequest.whatsapp).where(ExpertRequest.telegram_id==tid,
+                                ExpertRequest.whatsapp.is_not(None)).order_by(ExpertRequest.id.desc()).limit(1))
     return d
 
 
@@ -228,7 +233,8 @@ def _fmt_day(d):
     return d.strftime('%d/%m')
 
 
-EXPIRED_COMMANDS=[{'command':'subscribe','description':'اشترك الآن'},{'command':'contact','description':'خدمة العملاء'}]
+EXPIRED_COMMANDS=[{'command':'subscribe','description':'اشترك الآن'},{'command':'expert','description':'طلب متابعة مع خبير'},
+                  {'command':'contact','description':'خدمة العملاء'}]
 
 
 def subscribe_kb():
@@ -237,7 +243,7 @@ def subscribe_kb():
 
 def expired_kb():
     """العميل اللي تجربته أو رصيده خلص: زرار الاشتراك وزرار خدمة العملاء بس."""
-    return [[SUBSCRIBE_BTN]]+support_kb()
+    return [[SUBSCRIBE_BTN],[EXPERT_BTN]]+support_kb()
 
 
 def support_kb():
@@ -521,6 +527,7 @@ def _who(tid):
     if d['lang']:extra.append('لغة التطبيق: '+LANG_AR.get(d['lang'].split('-')[0],d['lang']))
     if d['premium']:extra.append('⭐ بريميوم')
     if d['phone']:extra.append(f'📱 +{d["phone"]}')
+    if d.get('whatsapp') and d['whatsapp']!=d['phone']:extra.append(f'💬 واتساب +{d["whatsapp"]}')
     label=' '.join(parts)+(' — '+'، '.join(extra) if extra else '')
     return label,u
 
@@ -538,8 +545,9 @@ def _notify_admins(text,keyboard=None,tid=None):
         i=text.find(name) if name else -1
         if i>=0:
             ents=[{'type':'text_mention','offset':_utf16(text[:i]),'length':_utf16(name),'user':{'id':int(tid)}}]
-        if d['phone']:
-            keyboard=(keyboard or [])+[[{'text':'💬 واتساب العميل','url':f'https://wa.me/{d["phone"]}'}]]
+        wa=d.get('whatsapp') or d['phone']
+        if wa:
+            keyboard=(keyboard or [])+[[{'text':'💬 واتساب العميل','url':f'https://wa.me/{wa}'}]]
     for admin in ADMINS:
         try:send(admin,text,keyboard,ents)
         except Exception:
@@ -575,11 +583,15 @@ def on_contact(msg):
         ci.phone=phone;ci.updated_at=utcnow()
         c=db.get(Customer,uid)
         contact_only=bool(c and (c.trial_used or eligible(db,uid)))
-    if contact_only:                     # الرقم للتواصل بس (التجربة بتتفعّل لوحدها من غير رقم)
-        send_markup(uid,'✅ شكرًا لك، سيتواصل معك فريق الصفوة على هذا الرقم.',NO_KB)
-        send(uid,'اختر من القائمة:',MAIN_MENU)
+    expert=awaiting_wa(uid)
+    if contact_only or expert:           # الرقم للتواصل بس (التجربة بتتفعّل لوحدها من غير رقم)
+        send_markup(uid,('✅ شكرًا لك، سيتواصل معك الخبير على هذا الرقم.\n'
+                         '💬 إذا كان رقم واتساب مختلفًا، اكتبه هنا مع كود الدولة، مثال: \u200e+201001234567')
+                    if expert else '✅ شكرًا لك، سيتواصل معك فريق الصفوة على هذا الرقم.',NO_KB)
+        send(uid,'اختر من القائمة:',expired_kb() if expired_state(uid) else MAIN_MENU)
         w,_=_who(uid)
-        _notify_admins(f'📱 عميل شارك رقمه للتواصل\nالعميل: {w}\nالـ ID: {uid}\nالرقم: +{phone}',tid=uid)
+        _notify_admins(('🧑‍💼 رقم تيليجرام لطلب متابعة مع خبير' if expert else '📱 عميل شارك رقمه للتواصل')
+                       +f'\nالعميل: {w}\nالـ ID: {uid}\nالرقم: +{phone}',tid=uid)
         return
     with Session.begin() as db:
         owner=db.get(TrialPhone,phone)
@@ -596,6 +608,74 @@ def on_contact(msg):
         return
     send_markup(uid,'✅ تم التحقق من رقمك.',NO_KB)
     send(uid,auto_trial(uid,phone),MAIN_MENU)
+
+
+_AWAIT_WA={}            # العملا اللي طلبوا خبير ومستنيين رقمهم: uid ← وقت الطلب
+
+
+def awaiting_wa(uid):
+    """العميل طلب خبير في آخر ٢٤ ساعة ولسه ما بعتش رقم واتساب (بيفضل شغال حتى بعد إعادة تشغيل البوت)."""
+    if uid in _AWAIT_WA:return True
+    from datetime import timedelta as _td
+    with Session() as db:
+        return bool(db.scalar(select(ExpertRequest.id).where(ExpertRequest.telegram_id==uid,ExpertRequest.whatsapp.is_(None),
+                                                            ExpertRequest.created_at>=utcnow()-_td(hours=24)).limit(1)))
+
+
+def handle_wa_text(uid,text):
+    """لو العميل مستني يبعت رقم واتساب: الرقم الصح بيتحفظ، والغلط بنطلب تصحيحه. بيرجّع True لو اتعامل معاه."""
+    num=wa_number(text)
+    if num and awaiting_wa(uid):
+        on_whatsapp(uid,num);return True
+    digits=sum(ch.isdigit() for ch in text)
+    if awaiting_wa(uid) and digits>=7 and digits>=len(text.replace(' ',''))*0.6:
+        bad_whatsapp(uid);return True
+    return False
+
+
+def wa_number(text):
+    """رقم واتساب بكود الدولة: لازم يبدأ بـ + أو 00، و٨–١٥ رقم. بيرجّع الأرقام بس أو None."""
+    t=(text or '').strip().translate(str.maketrans('٠١٢٣٤٥٦٧٨٩۰۱۲۳۴۵۶۷۸۹','01234567890123456789'))
+    for ch in ' -().\u200e\u200f\u202a\u202c':t=t.replace(ch,'')
+    if t.startswith('00'):t='+'+t[2:]
+    if not t.startswith('+'):return None
+    d=t[1:]
+    return d if d.isdigit() and 8<=len(d)<=15 and not d.startswith('0') else None
+
+
+def expert_request(uid):
+    """طلب متابعة مع خبير: إشعار للإدارة، وبنطلب من العميل رقمه (مشاركة رقم تيليجرام أو رقم واتساب بكود الدولة)."""
+    with Session.begin() as db:
+        db.add(ExpertRequest(telegram_id=uid))
+    _AWAIT_WA[uid]=time.time()
+    who,u=_who(uid)
+    kb=[[{'text':'💬 تواصل مع العميل على تيليجرام','url':f'https://t.me/{u}'}]] if u else None
+    _notify_admins(f'🧑‍💼 طلب متابعة مع خبير\nالعميل: {who}\nالـ ID: {uid}\n\nللرد من البوت: /r {uid} الرسالة',kb,tid=uid)
+    send_markup(uid,'🧑‍💼 وصل طلبك للمتابعة مع خبير من فريق الصفوة ✅\n\n'
+                    'حتى يتواصل معك الخبير:\n'
+                    '📱 اضغط زر «📱 مشاركة رقمي» بالأسفل لمشاركة رقم تيليجرام،\n'
+                    '💬 أو اكتب رقم واتساب مع كود الدولة، مثال: \u200e+201001234567',PHONE_KB)
+
+
+def on_whatsapp(uid,num):
+    """العميل كتب رقم واتساب بكود الدولة: بنحفظه مع طلب الخبير ونبلّغ الإدارة."""
+    with Session.begin() as db:
+        r=db.scalar(select(ExpertRequest).where(ExpertRequest.telegram_id==uid,ExpertRequest.whatsapp.is_(None))
+                    .order_by(ExpertRequest.id.desc()).limit(1))
+        if r:r.whatsapp=num
+        else:db.add(ExpertRequest(telegram_id=uid,whatsapp=num))
+    _AWAIT_WA.pop(uid,None)
+    expired=expired_state(uid)
+    send_markup(uid,'✅ شكرًا لك، سيتواصل معك الخبير على واتساب على هذا الرقم.',NO_KB)
+    send(uid,'اختر من القائمة:',expired_kb() if expired else MAIN_MENU)
+    who,_=_who(uid)
+    _notify_admins(f'💬 رقم واتساب لطلب متابعة مع خبير\nالعميل: {who}\nالـ ID: {uid}\nواتساب: +{num}',
+                   [[{'text':'💬 فتح واتساب','url':f'https://wa.me/{num}'}]],tid=uid)
+
+
+def bad_whatsapp(uid):
+    send_markup(uid,'⚠️ اكتب الرقم مع كود الدولة ويبدأ بعلامة + ، مثال: \u200e+201001234567\n'
+                    'أو اضغط زر «📱 مشاركة رقمي» بالأسفل.',PHONE_KB)
 
 
 def trial_phone(db,tid):
@@ -839,7 +919,13 @@ def process(update):
             if cb:call('answerCallbackQuery',{'callback_query_id':cb['id']})
             data=(cb or {}).get('data','')
             text=((msg or {}).get('text') or '').strip()
-            if data=='contact' or text.split('@')[0].lower()=='/contact':
+            if msg and msg.get('contact'):
+                on_contact(msg)
+            elif data=='expert' or text.split('@')[0].lower()=='/expert':
+                expert_request(who_id)
+            elif text and not text.startswith('/') and handle_wa_text(who_id,text):
+                pass
+            elif data=='contact' or text.split('@')[0].lower()=='/contact':
                 contact(who_id)
             elif data=='buy' or text.split('@')[0].lower()=='/subscribe' and WHOP_API_KEY:
                 send_buy(who_id)
@@ -856,10 +942,10 @@ def process(update):
     if cb and cb.get('data')=='buy':
         call('answerCallbackQuery',{'callback_query_id':cb['id']})
         send_buy(cb['from']['id']);return
-    if cb and cb.get('data') in ('pre','contact'):
+    if cb and cb.get('data') in ('pre','contact','expert'):
         uid=cb['from']['id'];ensure_user(uid,cb['from'].get('username',''))
         call('answerCallbackQuery',{'callback_query_id':cb['id']})
-        (send_premarket if cb['data']=='pre' else contact)(uid)
+        {'pre':send_premarket,'contact':contact,'expert':expert_request}[cb['data']](uid)
         return
     if cb:
         uid=cb['from']['id'];username=cb['from'].get('username','')
@@ -889,6 +975,7 @@ def process(update):
             return
         if cmd=='/premarket':send_premarket(uid);return
         if cmd=='/contact':contact(uid);return
+        if cmd=='/expert':expert_request(uid);return
         # الإدارة: /sub <رقم الطلب> <عدد الأيام> ← تفعيل اشتراك بعدد أيام مخصص
         if uid in ADMINS and text.startswith('/sub'):
             p=text.split()
@@ -954,13 +1041,15 @@ def process(update):
             lines=[f'👤 العميل {t}',f'الاسم: {d["name"] or "—"}',f'اسم المستخدم: {"@"+d["username"] if d["username"] else "—"}',
                    f'لغة التطبيق: {LANG_AR.get((d["lang"] or "").split("-")[0],d["lang"] or "—")}',
                    f'بريميوم: {"نعم" if d["premium"] else "لا"}',f'الرقم: {"+"+d["phone"] if d["phone"] else "لم يشاركه"}',
+                   f'واتساب (طلب خبير): {"+"+d["whatsapp"] if d.get("whatsapp") else "—"}',
                    f'النبذة: {d["bio"] or "—"}']
             body='\n'.join(lines)
             ents=None
             if d['name']:
                 i=body.find(d['name'])
                 ents=[{'type':'text_mention','offset':_utf16(body[:i]),'length':_utf16(d['name']),'user':{'id':t}}]
-            kb=[[{'text':'💬 واتساب','url':f'https://wa.me/{d["phone"]}'}]] if d['phone'] else None
+            wa=d.get('whatsapp') or d['phone']
+            kb=[[{'text':'💬 واتساب','url':f'https://wa.me/{wa}'}]] if wa else None
             try:send(uid,body,kb,ents)
             except Exception:send(uid,body,kb)
             return
@@ -985,6 +1074,9 @@ def process(update):
                 send(uid,'الصيغة: /r <ID العميل> <الرسالة>');return
             try:send(int(parts[1]),f'📩 رسالة من فريق الصفوة:\n{parts[2]}');send(uid,'✅ تم الإرسال')
             except Exception as exc:send(uid,f'لم يتم الإرسال: {str(exc)[:150]}')
+            return
+        # رقم واتساب بعد طلب متابعة مع خبير
+        if text and not text.startswith('/') and handle_wa_text(uid,text):
             return
         # أي رسالة من عميل (غير /start) بتتحول للإدارة، زي رقم الواتساب
         if text and not text.startswith('/') and uid not in ADMINS:

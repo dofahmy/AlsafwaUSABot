@@ -137,6 +137,14 @@ class CreditLedger(Base):
     delta=Column(Integer,default=0,nullable=False)
     created_at=Column(DateTime(timezone=True),default=utcnow)
 
+class ExpertRequest(Base):
+    """طلب متابعة مع خبير: العميل بيطلبه من زرار في القايمة (حتى لو تجربته أو رصيده خلص)."""
+    __tablename__='expert_requests'
+    id=Column(Integer,primary_key=True,autoincrement=True)
+    telegram_id=Column(BigInteger,nullable=False,index=True)
+    whatsapp=Column(String(32))                      # الرقم اللي كتبه بكود الدولة (من غير +)
+    created_at=Column(DateTime(timezone=True),default=utcnow)
+
 Base.metadata.create_all(engine)
 
 TRIAL_WINS=int(os.getenv('TRIAL_WINS','5'))        # التجربة المجانية = عدد التوصيات الناجحة
