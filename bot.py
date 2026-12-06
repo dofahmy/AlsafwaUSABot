@@ -4,7 +4,7 @@ from datetime import datetime, timezone
 from sqlalchemy import select
 from common import (Session, CustomerInfo, BLOCK_MARKS, mark_blocked, unmark_blocked, blocked_ids, Customer, Request, Event, Delivery, HistoricalDelivery, PremarketPost, queue_recent_closed,
                     grant, active, utcnow, Credit, credit, eligible, start_trial, add_credits, has_purchased, TRIAL_WINS, PACKAGE_SIZE,
-                    TrialPhone, CreditLedger, ExpertRequest)
+                    TrialPhone, CreditLedger, ExpertRequest, MonthlySub, monthly_until, grant_month, stop_month)
 from telegram_api import call,send,send_photo,send_document,send_markup
 LOG=logging.getLogger('rajih.bot')
 logging.basicConfig(level=logging.INFO)
@@ -49,26 +49,47 @@ SUBSCRIBE_BTN=({'text':'💳 اشترك الآن','callback_data':'buy'} if WHOP
                {'text':'💳 اشترك الآن','callback_data':'request:subscription'})
 
 
-def whop_link(tid):
+# الاشتراك الشهري: خطة Whop منفصلة (شهرية). لو مش متحددة ← زرار الشهري بيبعت طلب للإدارة تفعّله يدويًا
+WHOP_MONTHLY_CHECKOUT_URL=(os.getenv('WHOP_MONTHLY_CHECKOUT_URL') or '').strip()
+WHOP_MONTHLY_PLAN_ID=(os.getenv('WHOP_MONTHLY_PLAN_ID') or (WHOP_MONTHLY_CHECKOUT_URL.rstrip('/').split('/')[-1] if WHOP_MONTHLY_CHECKOUT_URL else '')).strip()
+MONTHLY_PRICE=os.getenv('MONTHLY_PRICE','').strip()
+
+
+def _fmt_date(d):
+    d=d.astimezone(NY)
+    return f'{d.day} {AR_MONTHS[d.month-1]} {d.year}'
+
+
+def whop_link(tid,plan=None,fallback=None):
     """صفحة دفع Whop خاصة بالعميل (الـ ID بتاعه في metadata). لو فشلت ← الرابط العام."""
     import requests as rq
-    if not WHOP_API_KEY:return WHOP_CHECKOUT_URL
+    plan=plan or WHOP_PLAN_ID
+    fallback=fallback or WHOP_CHECKOUT_URL
+    if not WHOP_API_KEY:return fallback
     head={'Authorization':f'Bearer {WHOP_API_KEY}','Content-Type':'application/json'}
     meta={'telegram_id':str(tid)}
-    for body in ({'variant_id':WHOP_PLAN_ID,'metadata':meta},{'plan_id':WHOP_PLAN_ID,'metadata':meta}):
+    for body in ({'variant_id':plan,'metadata':meta},{'plan_id':plan,'metadata':meta}):
         try:
             r=rq.post('https://api.whop.com/api/v1/checkout_configurations',json=body,headers=head,timeout=20)
             if r.ok and r.json().get('purchase_url'):return r.json()['purchase_url']
             LOG.warning('whop checkout %s: %s',r.status_code,r.text[:300])
         except Exception as exc:LOG.warning('whop checkout failed: %s',exc)
-    return WHOP_CHECKOUT_URL
+    return fallback
 
 
 def send_buy(uid):
     url=whop_link(uid)
     price=os.getenv('PACKAGE_PRICE','50')
-    send(uid,f'💳 باقة {PACKAGE_SIZE} توصيات — {price} دولار\nيمكنك شراء أكثر من باقة، ويُضاف رصيدها تلقائيًا بعد الدفع.\n'
-             'اضغط الزر التالي لإتمام الدفع بأمان عبر Whop.',[[{'text':'💳 ادفع الآن','url':url}]])
+    mprice=f' — {MONTHLY_PRICE} دولار' if MONTHLY_PRICE else ''
+    text=(f'اختر طريقة الاشتراك:\n\n'
+          f'📅 الاشتراك الشهري{mprice}\nجميع التوصيات لمدة شهر كامل من لحظة التفعيل.\n\n'
+          f'💳 باقة {PACKAGE_SIZE} توصيات — {price} دولار\nيمكنك شراء أكثر من باقة، ويُضاف رصيدها تلقائيًا بعد الدفع.\n\n'
+          'الدفع آمن عبر Whop.')
+    if WHOP_MONTHLY_PLAN_ID:
+        mbtn={'text':'📅 الاشتراك الشهري','url':whop_link(uid,WHOP_MONTHLY_PLAN_ID,WHOP_MONTHLY_CHECKOUT_URL or None)}
+    else:
+        mbtn={'text':'📅 الاشتراك الشهري','callback_data':'request:monthly'}
+    send(uid,text,[[mbtn],[{'text':f'💳 باقة {PACKAGE_SIZE} توصيات','url':url}]])
 EXPERT_BTN={'text':'🧑‍💼 طلب متابعة مع خبير','callback_data':'expert'}
 MAIN_MENU=[[{'text':'☀️ نظرة قبل الافتتاح','callback_data':'pre'}],
            [{'text':'📈 توصياتي اليوم','callback_data':'today'}, {'text':'📊 نتائج توصياتي','callback_data':'mine'}],
@@ -168,13 +189,20 @@ def ensure_user(tid,username=''):
 def account(tid):
     with Session() as db:
         cr=db.get(Credit,tid)
-        if not cr or not eligible(db,tid):
+        mu=monthly_until(db,tid)
+        if not eligible(db,tid):
             return 'حالة الاشتراك: غير نشط. يمكنك الاشتراك من «💳 اشترك الآن».'
         lines=['👤 بيانات اشتراكك']
-        if cr.balance>0:lines.append(f'💳 رصيدك: {_count(cr.balance,"توصية","توصيات")}')
-        if cr.mode=='trial' and cr.trial_wins<TRIAL_WINS:
+        if mu:
+            left=max(0,(mu-utcnow()).days)
+            dleft=('أقل من يوم' if not left else 'يوم واحد' if left==1 else 'يومان' if left==2 else
+                   f'{left} أيام' if left<=10 else f'{left} يومًا')
+            lines.append(f'📅 الاشتراك الشهري ساري حتى {_fmt_date(mu)} (متبقٍ {dleft})')
+        if cr and cr.balance>0:lines.append(f'💳 رصيدك: {_count(cr.balance,"توصية","توصيات")}')
+        if cr and cr.mode=='trial' and cr.trial_wins<TRIAL_WINS and not mu:
             lines.append(f'🎁 التجربة المجانية: {cr.trial_wins} من {TRIAL_WINS} توصيات ناجحة')
-        lines.append('\nℹ️ التوصية التي تضرب وقف الخسارة نعوّضك عنها بتوصية، والتوصية التي لا تُفعَّل لا تُحتسب.')
+        if not mu or (cr and cr.balance>0):
+            lines.append('\nℹ️ التوصية التي تضرب وقف الخسارة نعوّضك عنها بتوصية، والتوصية التي لا تُفعَّل لا تُحتسب.')
         return '\n'.join(lines)
 
 KIND_AR={
@@ -225,7 +253,7 @@ def _pct_from_levels(open_text,ev):
 
 def _count(n,one,many):
     if n==1:return f'{one} واحدة'
-    if n==2:return {'توصية':'توصيتان','جلسة':'جلستين'}.get(one,f'2 {one}')
+    if n==2:return {'توصية':'توصيتان','جلسة':'جلستين','يوم':'يومان','شهر':'شهران'}.get(one,f'2 {one}')
     return f'{n} {many if 3<=n<=10 else one}'
 
 
@@ -269,7 +297,7 @@ def expired_state(uid):
 
 
 def ended_short(state):
-    return 'انتهت فترة التجربة المجانية' if state=='trial' else 'انتهى رصيدك من التوصيات'
+    return 'انتهت فترة التجربة المجانية' if state=='trial' else 'انتهى اشتراكك'
 
 
 def set_expired_commands(uid,expired):
@@ -280,28 +308,53 @@ def set_expired_commands(uid,expired):
     except Exception:LOG.warning('chat commands for %s failed',uid)
 
 
+MONTHLY_REMIND_DAYS=int(os.getenv('MONTHLY_REMIND_DAYS','2'))
+
+
+def _monthly_ended(db,tid):
+    """الاشتراك الشهري هو اللي خلص (مش الرصيد)؟"""
+    m=db.get(MonthlySub,tid)
+    return bool(m and m.until is not None)
+
+
 def check_expiries():
     """كل دقيقة: أي تجربة أو اشتراك خلص ← رسالة للعميل، والقوايم تختفي ويفضل زرار خدمة العملاء بس."""
+    from common import _ledger
+    remind=[]
+    with Session.begin() as db:
+        for m in db.scalars(select(MonthlySub)).all():
+            u=m.until if m.until.tzinfo else m.until.replace(tzinfo=timezone.utc)
+            left=u-utcnow()
+            if timedelta(0)<left<=timedelta(days=MONTHLY_REMIND_DAYS):
+                cr=db.get(Credit,m.telegram_id)
+                if cr and cr.balance>0:continue           # عنده رصيد باقات هيكمل بيه
+                if _ledger(db,m.telegram_id,f'remind:{u.isoformat()}','month_remind',0):remind.append((m.telegram_id,u))
+    for tid,u in remind:
+        try:send(tid,f'⏰ اشتراكك الشهري في الصفوة ينتهي في {_fmt_date(u)}.\nللاستمرار دون انقطاع اضغط «اشترك الآن» وجدّد اشتراكك.',subscribe_kb())
+        except Exception:LOG.warning('monthly reminder to %s failed',tid)
     with Session.begin() as db:
         ended,back=[],[]
         for c in db.scalars(select(Customer).where(Customer.status.in_(('active','expired')))).all():
             ok=eligible(db,c.telegram_id)
             cr=db.get(Credit,c.telegram_id)
             if c.status=='active' and not ok and cr and cr.mode!='none':
-                c.status='expired';ended.append((c.telegram_id,_paid_before(db,c.telegram_id)))
+                c.status='expired';ended.append((c.telegram_id,_paid_before(db,c.telegram_id),_monthly_ended(db,c.telegram_id)))
             elif c.status=='expired' and ok:                  # رجعله رصيد (تعويض أو شراء)
                 c.status='active';back.append(c.telegram_id)
     for tid in back:
         set_expired_commands(tid,False)
-        try:send(tid,'✅ تمت إضافة رصيد إلى حسابك، وستصلك التوصيات الجديدة فور صدورها.',MAIN_MENU)
+        try:send(tid,'✅ تم تفعيل اشتراكك، وستصلك التوصيات الجديدة فور صدورها.',MAIN_MENU)
         except Exception:pass
-    for tid,paid in ended:
+    for tid,paid,monthly in ended:
         if paid:                       # التجربة لما تخلص: مفيش ولا رسالة للعميل
-            try:send(tid,'انتهى رصيدك من التوصيات. يسعدنا استمرارك معنا؛ اضغط «اشترك الآن» لإضافة باقة جديدة.',expired_kb())
+            msg=('انتهى اشتراكك الشهري. يسعدنا استمرارك معنا؛ اضغط «اشترك الآن» لتجديد الاشتراك.' if monthly else
+                 'انتهى رصيدك من التوصيات. يسعدنا استمرارك معنا؛ اضغط «اشترك الآن» لإضافة باقة جديدة.')
+            try:send(tid,msg,expired_kb())
             except Exception:LOG.warning('expiry notice to %s failed',tid)
         set_expired_commands(tid,True)
         who,_=_who(tid)
-        _notify_admins(f'⏰ {"انتهى رصيد" if paid else "انتهت تجربة"} العميل {who} (ID: {tid})',tid=tid)
+        what='انتهى الاشتراك الشهري للعميل' if monthly and paid else 'انتهى رصيد العميل' if paid else 'انتهت تجربة العميل'
+        _notify_admins(f'⏰ {what} {who} (ID: {tid})',tid=tid)
 
 
 def send_customers(admin):
@@ -319,6 +372,7 @@ def send_customers(admin):
             ph=trial_phone(db,c.telegram_id)
             rows.append({'ID':c.telegram_id,'username':('@'+c.username) if c.username else '','الموبايل':('+'+ph) if ph else '',
                          'الحالة':state,'الرصيد':cr.balance if cr else 0,
+                         'الشهري حتى':(monthly_until(db,c.telegram_id).astimezone(NY).strftime('%Y-%m-%d %H:%M') if monthly_until(db,c.telegram_id) else ''),
                          'نجاحات التجربة':f'{cr.trial_wins}/{TRIAL_WINS}' if cr and mode=='trial' else '',
                          'اشترى قبل كده':'نعم' if has_purchased(db,c.telegram_id) else '',
                          'تاريخ الدخول':c.created_at.astimezone(NY).strftime('%Y-%m-%d') if c.created_at else ''})
@@ -347,7 +401,7 @@ def reset_customer(tid):
         for model,col in ((Credit,Credit.telegram_id),(CreditLedger,CreditLedger.telegram_id),
                           (TrialPhone,TrialPhone.telegram_id),(Request,Request.telegram_id),
                           (Delivery,Delivery.telegram_id),(HistoricalDelivery,HistoricalDelivery.telegram_id),
-                          (CustomerInfo,CustomerInfo.telegram_id),(Customer,Customer.telegram_id)):
+                          (CustomerInfo,CustomerInfo.telegram_id),(MonthlySub,MonthlySub.telegram_id),(Customer,Customer.telegram_id)):
             db.execute(delete(model).where(col==tid))
     _PROFILE_SEEN.pop(tid,None)
     set_expired_commands(tid,False)
@@ -540,6 +594,8 @@ def _notify_admins(text,keyboard=None,tid=None):
     """لو فيه tid: اسم العميل في الرسالة بيبقى لينك يفتح حسابه، وزرار واتساب لو رقمه معانا."""
     ents=None
     if tid:
+        keyboard=(keyboard or [])+[[{'text':'✉️ رد على العميل','callback_data':f'adm:msg:{tid}'},
+                                    {'text':'👤 بطاقة العميل','callback_data':f'adm:c:{tid}'}]]
         d=info(tid)
         name=d['name']
         i=text.find(name) if name else -1
@@ -795,7 +851,7 @@ def auto_trial(tid,phone=''):
             'وبعد انتهاء التجربة يمكنك الاشتراك بباقات التوصيات من «💳 اشترك الآن».')
 
 
-def subscribe_now(tid):
+def subscribe_now(tid,monthly=False):
     """الاشتراك الآن: بيبعت للإدارة طلب تواصل واشتراك، والإدارة بتفعّل بعد الدفع."""
     with Session.begin() as db:
         existing=db.scalar(select(Request.id).where(Request.telegram_id==tid,Request.kind=='subscription',
@@ -806,10 +862,11 @@ def subscribe_now(tid):
             req=Request(telegram_id=tid,kind='subscription');db.add(req);db.flush();rid,again=req.id,False
     who,u=_who(tid)
     kb=[[{'text':'✅ تفعيل الاشتراك','callback_data':f'approve:{rid}'},{'text':'❌ رفض','callback_data':f'reject:{rid}'}]]
+    if monthly:kb.insert(0,[{'text':'📅 تفعيل الاشتراك الشهري','callback_data':f'grant:{rid}:m1'}])
     if u:kb.insert(0,[{'text':'💬 تواصل مع العميل','url':f'https://t.me/{u}'}])
     if not ADMINS:LOG.error('ADMIN_TELEGRAM_IDS فارغ — لن تصل طلبات الاشتراك لأحد')
     has_phone=bool(info(tid)['phone'])
-    _notify_admins(f'💳 {"تذكير: " if again else ""}طلب اشتراك وتواصل\nالعميل: {who}\nالـ ID: {tid}\nالطلب: #{rid}'
+    _notify_admins(f'💳 {"تذكير: " if again else ""}طلب {"اشتراك شهري" if monthly else "اشتراك"} وتواصل\nالعميل: {who}\nالـ ID: {tid}\nالطلب: #{rid}'
                    + ('' if u or has_phone else '\nℹ️ ليس له اسم مستخدم: اضغطي على اسمه لفتح حسابه، أو رُدّي عليه بأمر /r.'),kb,tid=tid)
     if again:
         msg='وصلنا طلبك من قبل ✅ وتم تذكير الفريق، وسنتواصل معك في أقرب وقت.'
@@ -845,7 +902,7 @@ def ask_days(actor,rid):
         cur_line=(f'\nرصيده الحالي: {_count(cr.balance,"توصية","توصيات")}، والعدد الجديد هيتضاف عليه.'
                   if cr and cr.balance>0 else '')
     who,_=_who(tid)
-    rows=[]
+    rows=[[{'text':'📅 اشتراك شهري','callback_data':f'grant:{rid}:m1'}]]
     for i in range(0,len(DAY_CHOICES),4):
         rows.append([{'text':_days(d),'callback_data':f'grant:{rid}:{d}'} for d in DAY_CHOICES[i:i+4]])
     rows.append([{'text':'❌ إلغاء','callback_data':'noop'}])
@@ -861,7 +918,14 @@ def decide(actor,action,rid,days=None):
         req=db.get(Request,rid)
         if not req or req.status!='pending':return 'الطلب تمت معالجته أو غير موجود.'
         c=db.get(Customer,req.telegram_id)
-        if action=='approve':
+        if action=='approve' and isinstance(days,str) and days.startswith('m'):
+            months=int(days[1:] or 1)
+            until=grant_month(db,req.telegram_id,f'request:{rid}',months,kind='month_admin')
+            req.status='approved'
+            notice=(f'✅ تم تفعيل اشتراكك الشهري في الصفوة حتى {_fmt_date(until)}.\n'
+                    'ستصلك التوصيات الجديدة هنا فور صدورها. أهلًا بك 👑')
+            admin_msg=f'✅ تم تفعيل الاشتراك الشهري للعميل {req.telegram_id} حتى {_fmt_date(until)}.'
+        elif action=='approve':
             if req.kind=='trial' and (c.trial_used or active(c)):return 'التجربة غير متاحة لهذا الحساب.'
             # Subscription approval is a manual administrative attestation of external payment.
             bal=add_credits(db,req.telegram_id,days,f'request:{rid}',kind='purchase')
@@ -886,6 +950,8 @@ def interact(uid,username,data):
         return decide(uid,action,int(rid))
     if data.startswith('grant:'):
         _,rid,days=(data.split(':')+['',''])[:3]
+        if rid.isdigit() and days.startswith('m') and days[1:].isdigit():
+            return decide(uid,'approve',int(rid),days)
         if not (rid.isdigit() and days.isdigit()):return 'طلب غير صحيح.'
         return decide(uid,'approve',int(rid),int(days))
     if data=='noop':return 'تم الإلغاء، ولم يُفعَّل أي شيء.'
@@ -894,6 +960,7 @@ def interact(uid,username,data):
         return f'🗑️ تم حذف العميل {tid} بالكامل. يقدر يبدأ من الأول كأنه جديد.' if reset_customer(tid) else 'العميل غير موجود.'
     if data=='request:trial':return 'تجربتك المجانية مفعّلة تلقائيًا ✅'
     if data=='request:subscription':return submit_request(uid,'subscription')
+    if data=='request:monthly':return subscribe_now(uid,monthly=True)
     if data=='mine':return mine(uid)
     if data=='today':return mine_today(uid)
     if data.startswith('sig:'):return show_signal(uid,data[4:])
@@ -901,6 +968,318 @@ def interact(uid,username,data):
     if data=='perf':return 'تم إلغاء هذه الخدمة.'
     if data=='account':return account(uid)
     return 'اختر من القائمة.'
+
+# ======================= لوحة الإدارة =======================
+# كل حاجة بالأزرار: العملاء، البحث، رسالة لعميل، رسالة جماعية، تفعيل شهر، إضافة توصيات، إيقاف، حذف
+_ADMIN_STATE={}          # admin_id ← {'mode':'msg'|'search'|'bcast_wait'|'bcast_ready', ...}
+PAGE=10
+GROUPS={'all':'كل العملاء','paid':'المشتركون الحاليون','trial':'في التجربة المجانية','expired':'المنتهي اشتراكهم',
+        'new':'لم يبدأوا بعد'}
+ADMIN_COMMANDS=[{'command':'admin','description':'لوحة الإدارة'},{'command':'customers','description':'ملف العملاء'},
+                {'command':'queue','description':'حالة رسائل آخر التوصيات'},{'command':'start','description':'البداية'}]
+
+
+def admin_menu():
+    return [[{'text':'👥 العملاء','callback_data':'adm:groups'},{'text':'🔎 بحث عن عميل','callback_data':'adm:search'}],
+            [{'text':'📣 رسالة جماعية','callback_data':'adm:bcast'}],
+            [{'text':'📄 ملف العملاء','callback_data':'adm:csv'},{'text':'📬 حالة الرسائل','callback_data':'adm:queue'}],
+            [{'text':'❓ كل الأوامر','callback_data':'adm:help'},{'text':'👁️ قائمة العميل','callback_data':'adm:custmenu'}]]
+
+
+def show_admin_menu(uid):
+    _ADMIN_STATE.pop(uid,None)
+    send(uid,'🛠️ لوحة إدارة الصفوة\nاختاري من الأزرار:',admin_menu())
+
+
+def _group_of(db,c):
+    cr=db.get(Credit,c.telegram_id)
+    mode=cr.mode if cr else 'none'
+    ok=eligible(db,c.telegram_id)
+    if ok and (mode=='paid' or monthly_until(db,c.telegram_id)):return 'paid'
+    if ok and mode=='trial':return 'trial'
+    if mode=='none':return 'new'
+    return 'expired'
+
+
+GROUP_ICON={'paid':'💳','trial':'🎁','expired':'⛔','new':'🆕'}
+
+
+def _label(db,c):
+    ci=db.get(CustomerInfo,c.telegram_id)
+    name=' '.join(x for x in ((ci.first_name if ci else None),(ci.last_name if ci else None)) if x)
+    lab=name or (f'@{c.username}' if c.username else str(c.telegram_id))
+    return lab[:28]
+
+
+def _members(group):
+    with Session() as db:
+        out=[]
+        blocked=blocked_ids(db)
+        for c in db.scalars(select(Customer).order_by(Customer.created_at.desc())).all():
+            if c.telegram_id in ADMINS:continue
+            g=_group_of(db,c)
+            if group in ('all',g):out.append((c.telegram_id,_label(db,c),g,c.telegram_id in blocked))
+    return out
+
+
+def admin_groups():
+    with Session() as db:
+        cnt={}
+        for c in db.scalars(select(Customer)).all():
+            if c.telegram_id in ADMINS:continue
+            g=_group_of(db,c);cnt[g]=cnt.get(g,0)+1
+    total=sum(cnt.values())
+    rows=[[{'text':f'👥 الكل ({total})','callback_data':'adm:list:all:0'}]]
+    for g in ('paid','trial','expired','new'):
+        rows.append([{'text':f'{GROUP_ICON[g]} {GROUPS[g]} ({cnt.get(g,0)})','callback_data':f'adm:list:{g}:0'}])
+    rows.append([{'text':'⬅️ القائمة','callback_data':'adm:menu'}])
+    return 'اختاري المجموعة:',rows
+
+
+def admin_list(group,page):
+    mem=_members(group)
+    if not mem:return f'لا يوجد عملاء في «{GROUPS[group]}».',[[{'text':'⬅️ رجوع','callback_data':'adm:groups'}]]
+    pages=(len(mem)-1)//PAGE+1
+    page=max(0,min(page,pages-1))
+    rows=[[{'text':f'{GROUP_ICON[g]} {lab}'+(' 🚫' if bl else ''),'callback_data':f'adm:c:{tid}'}]
+          for tid,lab,g,bl in mem[page*PAGE:(page+1)*PAGE]]
+    nav=[]
+    if page>0:nav.append({'text':'◀️ السابق','callback_data':f'adm:list:{group}:{page-1}'})
+    if page<pages-1:nav.append({'text':'التالي ▶️','callback_data':f'adm:list:{group}:{page+1}'})
+    if nav:rows.append(nav)
+    rows.append([{'text':f'📣 رسالة لكل «{GROUPS[group]}»','callback_data':f'adm:bg:{group}'}])
+    rows.append([{'text':'⬅️ رجوع','callback_data':'adm:groups'}])
+    return f'{GROUPS[group]}: {len(mem)} عميل — صفحة {page+1} من {pages}\nاضغطي على العميل لفتح بطاقته.',rows
+
+
+def admin_card(admin,tid):
+    _fill_from_getchat(tid)
+    d=info(tid)
+    with Session() as db:
+        c=db.get(Customer,tid)
+        if not c:return 'العميل غير موجود.',[[{'text':'⬅️ القائمة','callback_data':'adm:menu'}]]
+        g=_group_of(db,c)
+        cr=db.get(Credit,tid)
+        mu=monthly_until(db,tid)
+        blocked=tid in blocked_ids(db)
+        joined=c.created_at.astimezone(NY).strftime('%Y-%m-%d') if c.created_at else '—'
+    lines=[f'👤 {d["name"] or "بدون اسم"}',
+           f'الـ ID: {tid}',
+           f'اسم المستخدم: {"@"+d["username"] if d["username"] else "—"}',
+           f'الحالة: {GROUP_ICON[g]} {GROUPS[g]}'+(' — 🚫 حاظر البوت' if blocked else ''),
+           f'الاشتراك الشهري: {"حتى "+_fmt_date(mu) if mu else "—"}',
+           f'رصيد التوصيات: {cr.balance if cr else 0}',
+           f'التجربة: {cr.trial_wins}/{TRIAL_WINS}' if cr and cr.mode=='trial' else 'التجربة: —',
+           f'الرقم: {"+"+d["phone"] if d["phone"] else "—"}',
+           f'لغة التطبيق: {LANG_AR.get((d["lang"] or "").split("-")[0],d["lang"] or "—")}',
+           f'تاريخ الدخول: {joined}']
+    body='\n'.join(lines)
+    ents=None
+    if d['name']:
+        ents=[{'type':'text_mention','offset':_utf16(body[:body.find(d['name'])]),'length':_utf16(d['name']),'user':{'id':tid}}]
+    kb=[[{'text':'✉️ إرسال رسالة','callback_data':f'adm:msg:{tid}'}],
+        [{'text':'📅 تفعيل/تجديد شهر','callback_data':f'adm:month:{tid}'}],
+        [{'text':'➕ 10 توصيات','callback_data':f'adm:addq:{tid}:10'},{'text':'➕ 20 توصية','callback_data':f'adm:addq:{tid}:20'}],
+        [{'text':'⛔ إيقاف الاشتراك','callback_data':f'adm:stop:{tid}'},{'text':'🗑️ حذف العميل','callback_data':f'adm:del:{tid}'}]]
+    wa=d.get('whatsapp') or d['phone']
+    if wa:kb.append([{'text':'💬 واتساب','url':f'https://wa.me/{wa}'}])
+    if d['username']:kb.append([{'text':'💬 فتح المحادثة','url':f'https://t.me/{d["username"]}'}])
+    kb.append([{'text':'⬅️ العملاء','callback_data':'adm:groups'},{'text':'🏠 القائمة','callback_data':'adm:menu'}])
+    try:send(admin,body,kb,ents)
+    except Exception:send(admin,body,kb)
+    return None
+
+
+def _confirm(text,yes,back):
+    return text,[[{'text':'✅ تأكيد','callback_data':yes},{'text':'❌ إلغاء','callback_data':back}]]
+
+
+def admin_do_month(admin,tid,n=1):
+    with Session.begin() as db:
+        c=db.get(Customer,tid)
+        if not c:return 'العميل غير موجود.'
+        until=grant_month(db,tid,f'admin_month:{utcnow().isoformat()}',n,kind='month_admin')
+        c.status='active'
+    set_expired_commands(tid,False)
+    try:send(tid,f'✅ تم تفعيل اشتراكك الشهري في الصفوة حتى {_fmt_date(until)}.\nستصلك التوصيات الجديدة هنا فور صدورها 👑',MAIN_MENU)
+    except Exception:pass
+    return f'✅ الاشتراك الشهري للعميل {tid} ساري حتى {_fmt_date(until)}.'
+
+
+def admin_do_add(admin,tid,n):
+    with Session.begin() as db:
+        c=db.get(Customer,tid)
+        if not c:return 'العميل غير موجود.'
+        bal=add_credits(db,tid,n,f'admin:{utcnow().isoformat()}',kind='admin')
+        ok=eligible(db,tid);c.status='active' if ok else 'expired'
+    set_expired_commands(tid,not ok)
+    try:send(tid,f'✅ رصيدك في الصفوة الآن: {_days(bal)}.',MAIN_MENU)
+    except Exception:pass
+    return f'✅ رصيد العميل {tid} الآن: {_days(bal)}.'
+
+
+def admin_do_stop(admin,tid):
+    with Session.begin() as db:
+        c=db.get(Customer,tid)
+        if not c:return 'العميل غير موجود.'
+        cr=credit(db,tid);cr.balance=0
+        if cr.mode=='trial':cr.trial_wins=TRIAL_WINS
+        stop_month(db,tid)
+        c.status='expired' if cr.mode!='none' else c.status
+    set_expired_commands(tid,True)
+    return f'⛔ تم إيقاف اشتراك العميل {tid}.'
+
+
+def _deliver_admin_msg(target,msg):
+    """رسالة الإدارة للعميل: النص بعنوان «رسالة من فريق الصفوة»، والصورة/الملف بتتنسخ زي ما هي."""
+    text=(msg.get('text') or '').strip()
+    if text:
+        send(target,f'📩 رسالة من فريق الصفوة:\n{text}')
+    else:
+        call('copyMessage',{'chat_id':target,'from_chat_id':msg['chat']['id'],'message_id':msg['message_id']})
+
+
+def _search(q):
+    q=q.strip().lstrip('@').lower()
+    qd=''.join(ch for ch in q if ch.isdigit())
+    out=[]
+    with Session() as db:
+        for c in db.scalars(select(Customer)).all():
+            ci=db.get(CustomerInfo,c.telegram_id)
+            hay=' '.join(str(x) for x in (c.telegram_id,c.username or '',ci.first_name if ci else '',ci.last_name if ci else '',
+                                         ci.phone if ci else '') if x).lower()
+            if q in hay or (len(qd)>=4 and qd in hay.replace(' ','')):
+                out.append((c.telegram_id,_label(db,c),_group_of(db,c)))
+            if len(out)>=20:break
+    return out
+
+
+def admin_input(uid,msg):
+    """الرسالة اللي الإدارة بتكتبها بعد ما تدوس زرار (رسالة لعميل، بحث، رسالة جماعية). True لو اتعاملنا معاها."""
+    st=_ADMIN_STATE.get(uid)
+    if not st:return False
+    text=(msg.get('text') or '').strip()
+    if text.startswith('/'):
+        _ADMIN_STATE.pop(uid,None);return False
+    if st['mode']=='msg':
+        tid=st['tid'];_ADMIN_STATE.pop(uid,None)
+        w,_=_who(tid)
+        try:
+            _deliver_admin_msg(tid,msg)
+            send(uid,f'✅ تم الإرسال إلى {w}',[[{'text':'✉️ رسالة أخرى لنفس العميل','callback_data':f'adm:msg:{tid}'}],
+                                               [{'text':'👤 بطاقة العميل','callback_data':f'adm:c:{tid}'},{'text':'🏠 القائمة','callback_data':'adm:menu'}]])
+        except Exception as exc:
+            if any(m in str(exc) for m in BLOCK_MARKS):mark_blocked(tid)
+            send(uid,f'لم يتم الإرسال: {str(exc)[:150]}',[[{'text':'🏠 القائمة','callback_data':'adm:menu'}]])
+        return True
+    if st['mode']=='search':
+        _ADMIN_STATE.pop(uid,None)
+        res=_search(text)
+        if not res:
+            send(uid,'لا توجد نتائج. جرّبي جزءًا من الاسم أو اسم المستخدم أو الرقم أو الـ ID.',
+                 [[{'text':'🔎 بحث جديد','callback_data':'adm:search'},{'text':'🏠 القائمة','callback_data':'adm:menu'}]])
+        else:
+            rows=[[{'text':f'{GROUP_ICON[g]} {lab}','callback_data':f'adm:c:{tid}'}] for tid,lab,g in res]
+            rows.append([{'text':'🔎 بحث جديد','callback_data':'adm:search'},{'text':'🏠 القائمة','callback_data':'adm:menu'}])
+            send(uid,f'نتائج البحث ({len(res)}):',rows)
+        return True
+    if st['mode']=='bcast_wait':
+        n=len([m for m in _members(st['group']) if not m[3]])
+        _ADMIN_STATE[uid]={'mode':'bcast_ready','group':st['group'],'msg':msg}
+        send(uid,f'📣 هتتبعت الرسالة دي لـ {n} عميل ({GROUPS[st["group"]]}).\nمتأكدة؟',
+             [[{'text':'✅ إرسال للكل','callback_data':'adm:bsend'},{'text':'❌ إلغاء','callback_data':'adm:cancel'}]])
+        return True
+    return False
+
+
+def admin_broadcast(uid):
+    st=_ADMIN_STATE.pop(uid,None)
+    if not st or st.get('mode')!='bcast_ready':return 'لا توجد رسالة جاهزة للإرسال.'
+    targets=[m[0] for m in _members(st['group']) if not m[3]]
+    send(uid,f'⏳ جاري الإرسال إلى {len(targets)} عميل...')
+    ok=fail=0
+    for tid in targets:
+        try:
+            _deliver_admin_msg(tid,st['msg']);ok+=1
+        except Exception as exc:
+            fail+=1
+            if any(m in str(exc) for m in BLOCK_MARKS):mark_blocked(tid)
+        time.sleep(0.05)
+    return f'✅ تم الإرسال: {ok}' + (f'\n⚠️ لم يصل: {fail} (غالبًا حظروا البوت)' if fail else '')
+
+
+ADMIN_HELP=('📖 أوامر الإدارة (كلها موجودة كأزرار في /admin):\n\n'
+            '/admin — لوحة الإدارة\n'
+            '/customers — ملف العملاء\n'
+            '/queue — حالة رسائل آخر التوصيات\n'
+            '/who ID — بيانات عميل\n'
+            '/r ID الرسالة — رسالة لعميل\n'
+            '/month ID [شهور] — تفعيل/تجديد الاشتراك الشهري\n'
+            '/add ID عدد — إضافة توصيات للرصيد\n'
+            '/set ID عدد — تحديد الرصيد (0 = إيقاف كل الاشتراك)\n'
+            '/sub رقم_الطلب عدد — تفعيل طلب اشتراك بعدد توصيات\n'
+            '/reset ID — حذف العميل بالكامل\n'
+            '/purge_replay — حذف رسائل الإعادات القديمة')
+
+
+def admin_callback(uid,data):
+    """أزرار الإدارة. بترجّع (نص، أزرار) أو نص أو None لو الدالة بعتت بنفسها."""
+    p=data.split(':')
+    a=p[1] if len(p)>1 else ''
+    if a=='menu':show_admin_menu(uid);return None
+    if a=='cancel':_ADMIN_STATE.pop(uid,None);return 'تم الإلغاء.',admin_menu()
+    if a=='groups':return admin_groups()
+    if a=='list':return admin_list(p[2],int(p[3]))
+    if a=='c':return admin_card(uid,int(p[2]))
+    if a=='custmenu':send(uid,'قائمة العميل كما يراها العملاء:',MAIN_MENU);return None
+    if a=='help':return ADMIN_HELP,[[{'text':'🏠 القائمة','callback_data':'adm:menu'}]]
+    if a=='csv':send_customers(uid);return None
+    if a=='queue':
+        with Session() as db:
+            evs=list(db.scalars(select(Event).order_by(Event.id.desc()).limit(6)).all())
+            lines=['📬 آخر الرسائل:']
+            for ev in evs:
+                ds=list(db.scalars(select(Delivery).where(Delivery.event_id==ev.id)).all())
+                st={}
+                for d in ds:st[d.status]=st.get(d.status,0)+1
+                lines.append(f'\n{ev.symbol} — {ev.kind}: '+(', '.join(f'{k} {v}' for k,v in st.items()) or 'لا أحد'))
+        return '\n'.join(lines)[:4000],[[{'text':'🏠 القائمة','callback_data':'adm:menu'}]]
+    if a=='search':
+        _ADMIN_STATE[uid]={'mode':'search'}
+        return '🔎 اكتبي جزءًا من اسم العميل، أو اسم المستخدم، أو رقمه، أو الـ ID:',[[{'text':'❌ إلغاء','callback_data':'adm:cancel'}]]
+    if a=='msg':
+        tid=int(p[2]);w,_=_who(tid)
+        _ADMIN_STATE[uid]={'mode':'msg','tid':tid}
+        return (f'✉️ اكتبي الرسالة اللي هتتبعت لـ {w}\n(ممكن تبعتي صورة أو ملف كمان)',
+                [[{'text':'❌ إلغاء','callback_data':'adm:cancel'}]])
+    if a=='bcast':
+        rows=[[{'text':f'{GROUP_ICON.get(g,"👥")} {GROUPS[g]}','callback_data':f'adm:bg:{g}'}] for g in ('all','paid','trial','expired','new')]
+        rows.append([{'text':'⬅️ القائمة','callback_data':'adm:menu'}])
+        return '📣 لمين الرسالة الجماعية؟',rows
+    if a=='bg':
+        g=p[2];n=len([m for m in _members(g) if not m[3]])
+        _ADMIN_STATE[uid]={'mode':'bcast_wait','group':g}
+        return (f'📣 اكتبي الرسالة لـ «{GROUPS[g]}» ({n} عميل).\n(ممكن تبعتي صورة أو ملف كمان)\nهيظهرلك تأكيد قبل الإرسال.',
+                [[{'text':'❌ إلغاء','callback_data':'adm:cancel'}]])
+    if a=='bsend':return admin_broadcast(uid),admin_menu()
+    if a=='month':
+        tid=int(p[2]);w,_=_who(tid)
+        return _confirm(f'📅 تفعيل/تجديد الاشتراك الشهري لـ {w}؟\n(لو ساري هيتمد شهر من نهايته)',f'adm:monthok:{tid}',f'adm:c:{tid}')
+    if a=='monthok':return admin_do_month(uid,int(p[2])),[[{'text':'👤 بطاقة العميل','callback_data':f'adm:c:{p[2]}'},{'text':'🏠 القائمة','callback_data':'adm:menu'}]]
+    if a=='addq':
+        tid,n=int(p[2]),int(p[3]);w,_=_who(tid)
+        return _confirm(f'➕ إضافة {_days(n)} لرصيد {w}؟',f'adm:addok:{tid}:{n}',f'adm:c:{tid}')
+    if a=='addok':return admin_do_add(uid,int(p[2]),int(p[3])),[[{'text':'👤 بطاقة العميل','callback_data':f'adm:c:{p[2]}'},{'text':'🏠 القائمة','callback_data':'adm:menu'}]]
+    if a=='stop':
+        tid=int(p[2]);w,_=_who(tid)
+        return _confirm(f'⛔ إيقاف اشتراك {w}؟ (الرصيد والشهري والتجربة)',f'adm:stopok:{tid}',f'adm:c:{tid}')
+    if a=='stopok':return admin_do_stop(uid,int(p[2])),[[{'text':'👤 بطاقة العميل','callback_data':f'adm:c:{p[2]}'},{'text':'🏠 القائمة','callback_data':'adm:menu'}]]
+    if a=='del':
+        tid=int(p[2]);w,_=_who(tid)
+        return (f'⚠️ هتحذفي العميل {w} (ID: {tid}) بالكامل: رصيده، وتجربته، ورقمه، وطلباته.\nمتأكدة؟',
+                [[{'text':'🗑️ تأكيد الحذف','callback_data':f'reset:{tid}'},{'text':'❌ إلغاء','callback_data':f'adm:c:{tid}'}]])
+    return 'اختاري من القائمة.',admin_menu()
+
 
 def process(update):
     msg=update.get('message')
@@ -929,6 +1308,9 @@ def process(update):
                 contact(who_id)
             elif data=='buy' or text.split('@')[0].lower()=='/subscribe' and WHOP_API_KEY:
                 send_buy(who_id)
+            elif data=='request:monthly':
+                r=subscribe_now(who_id,monthly=True)
+                if r:send(who_id,r,None)
             elif data=='request:subscription' and not WHOP_CHECKOUT_URL:
                 r=subscribe_now(who_id)
                 if r:send(who_id,r,None)
@@ -947,6 +1329,14 @@ def process(update):
         call('answerCallbackQuery',{'callback_query_id':cb['id']})
         {'pre':send_premarket,'contact':contact,'expert':expert_request}[cb['data']](uid)
         return
+    if cb and cb['from']['id'] in ADMINS and (cb.get('data') or '').startswith('adm:'):
+        uid=cb['from']['id']
+        call('answerCallbackQuery',{'callback_query_id':cb['id']})
+        r=admin_callback(uid,cb['data'])
+        if r is None:return
+        if isinstance(r,tuple):send(uid,r[0],r[1])
+        else:send(uid,r,admin_menu())
+        return
     if cb:
         uid=cb['from']['id'];username=cb['from'].get('username','')
         response=interact(uid,username,cb.get('data',''))
@@ -959,10 +1349,13 @@ def process(update):
         return
     if msg and msg['chat']['type']=='private':
         uid=msg['from']['id'];ensure_user(uid,msg['from'].get('username',''))
+        if uid in ADMINS and admin_input(uid,msg):return
         if msg.get('contact'):
             on_contact(msg);return
         text=(msg.get('text') or '').strip()
         cmd=text.split()[0].split('@')[0].lower() if text.startswith('/') else ''
+        if uid in ADMINS and cmd in ('/admin','/start','/menu'):
+            show_admin_menu(uid);return
         # أوامر القائمة
         if cmd=='/subscribe' and WHOP_API_KEY:
             send_buy(uid);return
@@ -982,6 +1375,21 @@ def process(update):
             if len(p)!=3 or not p[1].isdigit() or not p[2].isdigit() or int(p[2])<1:
                 send(uid,'الصيغة: /sub <رقم الطلب> <عدد التوصيات>\nمثال: /sub 12 40');return
             send(uid,decide(uid,'approve',int(p[1]),int(p[2])) );return
+        # الإدارة: /month <ID> [عدد الشهور] ← تفعيل أو تجديد الاشتراك الشهري (من دلوقتي، أو من نهاية الحالي لو ساري)
+        if uid in ADMINS and cmd=='/month':
+            p=text.split()
+            if len(p) not in (2,3) or not p[1].isdigit() or (len(p)==3 and not p[2].isdigit()):
+                send(uid,'الصيغة: /month <ID العميل> [عدد الشهور]\nمثال: /month 123456789 ← شهر واحد\nمثال: /month 123456789 3 ← ٣ شهور');return
+            tid,n=int(p[1]),int(p[2]) if len(p)==3 else 1
+            with Session.begin() as db:
+                c=db.get(Customer,tid)
+                if not c:send(uid,'هذا العميل غير موجود في البوت.');return
+                until=grant_month(db,tid,f'admin_month:{utcnow().isoformat()}',n,kind='month_admin')
+                c.status='active'
+            set_expired_commands(tid,False)
+            try:send(tid,f'✅ تم تفعيل اشتراكك الشهري في الصفوة حتى {_fmt_date(until)}.\nستصلك التوصيات الجديدة هنا فور صدورها 👑',MAIN_MENU)
+            except Exception:pass
+            send(uid,f'✅ الاشتراك الشهري للعميل {tid} ساري حتى {_fmt_date(until)}.');return
         # الإدارة: /add <ID> <عدد> ← إضافة توصيات للرصيد ، /set <ID> <عدد> ← تحديد الرصيد (0 = إيقاف)
         if uid in ADMINS and (text.startswith('/add') or text.startswith('/set')):
             p=text.split()
@@ -997,6 +1405,7 @@ def process(update):
                 else:
                     cr.balance=n;cr.mode='paid' if n else cr.mode
                     if not n and cr.mode=='trial':cr.trial_wins=TRIAL_WINS
+                    if not n:stop_month(db,tid)                  # إيقاف = الرصيد والاشتراك الشهري
                     db.add(credit(db,tid));bal=n
                 ok=eligible(db,tid)
                 c.status='active' if ok else 'expired'
@@ -1168,6 +1577,9 @@ def main():
         call('setMyDescription',{'description':BOT_DESCRIPTION})
         call('setMyShortDescription',{'short_description':BOT_SHORT_DESCRIPTION})
     except Exception:LOG.exception('Cannot set bot commands')
+    for a in ADMINS:                        # زرار Menu عند الإدارة: أوامر الإدارة
+        try:call('setMyCommands',{'commands':ADMIN_COMMANDS,'scope':{'type':'chat','chat_id':a}})
+        except Exception:LOG.warning('admin commands for %s failed',a)
     try:backfill_trials()
     except Exception:LOG.exception('backfill trials failed')
     offset=None

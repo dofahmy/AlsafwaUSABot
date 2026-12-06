@@ -145,6 +145,14 @@ class ExpertRequest(Base):
     whatsapp=Column(String(32))                      # الرقم اللي كتبه بكود الدولة (من غير +)
     created_at=Column(DateTime(timezone=True),default=utcnow)
 
+class MonthlySub(Base):
+    """الاشتراك الشهري: من لحظة التفعيل لنفس اليوم والساعة في الشهر اللي بعده."""
+    __tablename__='monthly_subs'
+    telegram_id=Column(BigInteger,primary_key=True)
+    started_at=Column(DateTime(timezone=True),default=utcnow)
+    until=Column(DateTime(timezone=True),nullable=False)
+    updated_at=Column(DateTime(timezone=True),default=utcnow)
+
 Base.metadata.create_all(engine)
 
 TRIAL_WINS=int(os.getenv('TRIAL_WINS','5'))        # التجربة المجانية = عدد التوصيات الناجحة
@@ -158,8 +166,56 @@ def credit(db, tid):
     return c
 
 
+def _aware(d):
+    return d.replace(tzinfo=timezone.utc) if d is not None and d.tzinfo is None else d
+
+
+def monthly_until(db, tid):
+    """نهاية الاشتراك الشهري لو لسه ساري، وإلا None."""
+    m=db.get(MonthlySub,tid)
+    if m and _aware(m.until)>utcnow():return _aware(m.until)
+    return None
+
+
+def add_months(d, n=1):
+    """نفس اليوم والساعة بعد n شهر (٣١ يناير ← ٢٨ أو ٢٩ فبراير)."""
+    import calendar
+    y,mo=d.year,d.month+n
+    y+=(mo-1)//12;mo=(mo-1)%12+1
+    return d.replace(year=y,month=mo,day=min(d.day,calendar.monthrange(y,mo)[1]))
+
+
+def grant_month(db, tid, ref, months=1, kind='month'):
+    """تفعيل/تجديد الاشتراك الشهري. لو ساري بيتمد من نهايته، وإلا من دلوقتي. مرة واحدة بس لكل مرجع (رقم الدفعة)."""
+    cust=db.get(Customer,tid)
+    if not _ledger(db,tid,ref,kind,0):
+        m=db.get(MonthlySub,tid)
+        return _aware(m.until) if m else None
+    now=utcnow()
+    m=db.get(MonthlySub,tid)
+    base=_aware(m.until) if m and _aware(m.until)>now else now
+    until=add_months(base,months)
+    if m:
+        if _aware(m.until)<=now:m.started_at=now
+        m.until=until;m.updated_at=now
+    else:
+        db.add(MonthlySub(telegram_id=tid,started_at=now,until=until,updated_at=now))
+    c=credit(db,tid)
+    if c.mode!='paid':c.mode='paid'
+    c.updated_at=now
+    if cust and cust.status!='expired':cust.status='active'
+    db.flush()
+    return until
+
+
+def stop_month(db, tid):
+    m=db.get(MonthlySub,tid)
+    if m:m.until=utcnow();m.updated_at=utcnow()
+
+
 def eligible(db, tid):
-    """العميل يستلم توصيات جديدة؟ رصيد مدفوع > 0، أو في التجربة ولسه ما وصلش لـ TRIAL_WINS توصية ناجحة."""
+    """العميل يستلم توصيات جديدة؟ اشتراك شهري ساري، أو رصيد مدفوع > 0، أو في التجربة ولسه ما وصلش لـ TRIAL_WINS توصية ناجحة."""
+    if monthly_until(db,tid):return True
     c=db.get(Credit,tid)
     if not c:return False
     return c.balance>0 or (c.mode=='trial' and c.trial_wins<TRIAL_WINS)
@@ -172,7 +228,7 @@ def active(customer):
 
 
 def has_purchased(db, tid):
-    return bool(db.scalar(select(CreditLedger.id).where(CreditLedger.telegram_id==tid,CreditLedger.kind.in_(('purchase','admin')))))
+    return bool(db.scalar(select(CreditLedger.id).where(CreditLedger.telegram_id==tid,CreditLedger.kind.in_(('purchase','admin','month','month_admin')))))
 
 
 def _ledger(db, tid, ref, kind, delta):
@@ -211,6 +267,7 @@ def apply_signal_event(db, kind, signal_id, recipients):
         charged=bool(db.scalar(select(CreditLedger.id).where(CreditLedger.telegram_id==tid,CreditLedger.ref==signal_id,
                                                              CreditLedger.kind=='charge')))
         if kind=='open':
+            if monthly_until(db,tid):continue          # المشترك الشهري: التوصية ما بتتخصمش من رصيده
             if c.balance>0 and _ledger(db,tid,signal_id,'charge',-1):
                 c.balance-=1
                 if c.balance==2:low.append(tid)

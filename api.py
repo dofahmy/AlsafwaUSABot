@@ -5,7 +5,7 @@ import os, json, hmac, hashlib, base64, time, logging
 from fastapi import FastAPI, Header, HTTPException, Request as HTTPRequest
 from pydantic import BaseModel, Field
 from sqlalchemy import select
-from common import Session, Customer, Event, Delivery, Payment, PremarketPost, queue_recent_closed, grant, active, utcnow, eligible, apply_signal_event, add_credits, PACKAGE_SIZE
+from common import Session, Customer, Event, Delivery, Payment, PremarketPost, queue_recent_closed, grant, active, utcnow, eligible, apply_signal_event, add_credits, PACKAGE_SIZE, grant_month
 from telegram_api import send
 
 app=FastAPI(title='Rajih Customer API',docs_url=None,redoc_url=None)
@@ -94,6 +94,15 @@ def confirmed_payment(x:ExternalConfirmation,x_payment_bridge_key:str|None=Heade
 LOG=logging.getLogger('safwa.whop')
 ADMINS=[int(x) for x in os.getenv('ADMIN_TELEGRAM_IDS','').replace(' ','').split(',') if x.isdigit()]
 PACKAGE_PRICE=float(os.getenv('PACKAGE_PRICE','50'))
+_MCU=(os.getenv('WHOP_MONTHLY_CHECKOUT_URL') or '').strip()
+WHOP_MONTHLY_PLAN_ID=(os.getenv('WHOP_MONTHLY_PLAN_ID') or (_MCU.rstrip('/').split('/')[-1] if _MCU else '')).strip()
+AR_MONTHS=['يناير','فبراير','مارس','أبريل','مايو','يونيو','يوليو','أغسطس','سبتمبر','أكتوبر','نوفمبر','ديسمبر']
+
+
+def _fmt_date(d):
+    from zoneinfo import ZoneInfo
+    d=d.astimezone(ZoneInfo('America/New_York'))
+    return f'{d.day} {AR_MONTHS[d.month-1]} {d.year}'
 
 
 def _whop_verify(body:bytes, headers)->bool:
@@ -161,6 +170,25 @@ async def whop_webhook(req:HTTPRequest):
     except (TypeError,ValueError):packages=1
     n=packages*PACKAGE_SIZE
     email=_find(data,'user.email','member.email','email') or ''
+    plan=str(_find(data,'plan.id','plan_id','membership.plan.id','membership.plan_id','line_items.0.plan_id',
+                   'checkout_configuration.plan.id','checkout_configuration.plan_id') or '')
+    monthly=bool(WHOP_MONTHLY_PLAN_ID) and plan==WHOP_MONTHLY_PLAN_ID
+    if monthly:
+        if not tid or not str(tid).isdigit():
+            _admins(f'💰 دفعة اشتراك شهري على Whop من غير ID تيليجرام\nالمبلغ: {amount}\nالإيميل: {email}\nرقم الدفعة: {pay_id}\n'
+                    f'فعّلي الشهر يدويًا: /month ID_العميل')
+            return {'ok':True,'unmatched':True}
+        tid=int(tid)
+        with Session.begin() as db:
+            if db.scalar(select(Payment.id).where(Payment.provider_payment_id==f'whop:{pay_id}')):
+                return {'ok':True,'duplicate':True}
+            if not db.get(Customer,tid):db.add(Customer(telegram_id=tid));db.flush()
+            db.add(Payment(provider='whop',provider_payment_id=f'whop:{pay_id}',telegram_id=tid,period_days=30))
+            until=grant_month(db,tid,f'whop:{pay_id}',packages)
+        try:send(tid,f'✅ تم استلام الدفع بنجاح، وتم تفعيل اشتراكك الشهري حتى {_fmt_date(until)}.\nستصلك التوصيات الجديدة فور صدورها 👑')
+        except Exception as exc:print('WHOP: رسالة العميل ما اتبعتتش:',exc,flush=True)
+        _admins(f'💰 دفعة Whop (اشتراك شهري): العميل {tid} — ساري حتى {_fmt_date(until)}.\nالمبلغ: {amount} — {email}')
+        return {'ok':True,'monthly_until':until.isoformat()}
     if not tid or not str(tid).isdigit():
         _admins(f'💰 دفعة جديدة على Whop من غير ID تيليجرام\nالمبلغ: {amount}\nالإيميل: {email}\nرقم الدفعة: {pay_id}\n'
                 f'أضيفي الرصيد يدويًا: /add ID_العميل {n}')
