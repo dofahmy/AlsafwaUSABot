@@ -79,14 +79,26 @@ def whop_link(tid,plan=None,fallback=None):
 
 SHOW_PACKAGE=os.getenv('SHOW_PACKAGE','0')=='1'          # باقة الـ١٠ توصيات مخفية لحد ما تتغير لـ1
 PROMO_CODE=(os.getenv('PROMO_CODE') or '').strip()   # من متغيرات ريلواي؛ مش موجود أو فاضي = من غير سطر البرومو كود
+PROMO_DISCOUNT=(os.getenv('PROMO_DISCOUNT') or '').strip()
+PROMO_PRICE=(os.getenv('PROMO_PRICE') or '').strip()   # السعر بعد الخصم زي ما هو على Whop؛ لو موجود السعر القديم بيتشطب   # قيمة الخصم زي ما هي على Whop (مثلاً 83%)؛ اختياري
 
 def send_buy(uid):
     url=whop_link(uid)
     price=os.getenv('PACKAGE_PRICE','50')
-    mprice=f' — {MONTHLY_PRICE} دولار' if MONTHLY_PRICE else ''
+    ents=[]
+    if MONTHLY_PRICE and PROMO_PRICE:
+        old=f'{MONTHLY_PRICE} دولار'
+        head='📅 الاشتراك الشهري — '
+        u16=lambda t:len(t.encode('utf-16-le'))//2
+        ents=[{'type':'strikethrough','offset':u16(head),'length':u16(old)},
+              {'type':'bold','offset':u16(head+old+' '),'length':u16(f'{PROMO_PRICE} دولار')}]
+        mprice=f' — {old} {PROMO_PRICE} دولار'
+    else:
+        mprice=f' — {MONTHLY_PRICE} دولار' if MONTHLY_PRICE else ''
     text='📅 الاشتراك الشهري'+mprice+'\nجميع التوصيات لمدة شهر كامل من لحظة التفعيل.\n\n'
     if PROMO_CODE:
-        text+=f'🎁 استخدم البرومو كود {PROMO_CODE} للحصول على خصم على الاشتراك الشهري.\n\n'
+        text+=(f'🎁 استخدم البرومو كود {PROMO_CODE} لخصم {PROMO_DISCOUNT} على الاشتراك الشهري.\n\n' if PROMO_DISCOUNT else
+               f'🎁 استخدم البرومو كود {PROMO_CODE} للحصول على خصم على الاشتراك الشهري.\n\n')
     if SHOW_PACKAGE:
         text=('اختر طريقة الاشتراك:\n\n'+text+
               f'💳 باقة {PACKAGE_SIZE} توصيات — {price} دولار\nيمكنك شراء أكثر من باقة، ويُضاف رصيدها تلقائيًا بعد الدفع.\n\n')
@@ -97,7 +109,7 @@ def send_buy(uid):
         mbtn={'text':'📅 الاشتراك الشهري','callback_data':'request:monthly'}
     kb=[[mbtn]]
     if SHOW_PACKAGE: kb.append([{'text':f'💳 باقة {PACKAGE_SIZE} توصيات','url':url}])
-    send(uid,text,kb)
+    send(uid,text,kb,entities=ents or None)
 EXPERT_BTN={'text':'🧑‍💼 طلب متابعة مع خبير','callback_data':'expert'}
 MAIN_MENU=[[{'text':'☀️ نظرة قبل الافتتاح','callback_data':'pre'}],
            [{'text':'📈 توصياتي اليوم','callback_data':'today'}, {'text':'📊 نتائج توصياتي','callback_data':'mine'}],
