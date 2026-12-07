@@ -1,5 +1,5 @@
 """Telegram long polling bot. No purchases, checkout links, or payment verification via chat."""
-import os, time, json, logging
+import os, re, time, json, logging
 from datetime import datetime, timezone
 from sqlalchemy import select
 from common import (Session, CustomerInfo, BLOCK_MARKS, mark_blocked, unmark_blocked, blocked_ids, Customer, Request, Event, Delivery, HistoricalDelivery, PremarketPost, queue_recent_closed,
@@ -51,7 +51,7 @@ SUBSCRIBE_BTN=({'text':'💳 اشترك الآن','callback_data':'buy'} if WHOP
 
 # الاشتراك الشهري: خطة Whop منفصلة (شهرية). لو مش متحددة ← زرار الشهري بيبعت طلب للإدارة تفعّله يدويًا
 WHOP_MONTHLY_CHECKOUT_URL=(os.getenv('WHOP_MONTHLY_CHECKOUT_URL') or '').strip()
-WHOP_MONTHLY_PLAN_ID=(os.getenv('WHOP_MONTHLY_PLAN_ID') or (WHOP_MONTHLY_CHECKOUT_URL.rstrip('/').split('/')[-1] if WHOP_MONTHLY_CHECKOUT_URL else '')).strip()
+WHOP_MONTHLY_PLAN_ID=(os.getenv('WHOP_MONTHLY_PLAN_ID') or ((re.search(r'plan_[A-Za-z0-9]+',WHOP_MONTHLY_CHECKOUT_URL) or re.search(r'[^/?#]+$',WHOP_MONTHLY_CHECKOUT_URL.split('?')[0].rstrip('/'))).group(0) if WHOP_MONTHLY_CHECKOUT_URL else '')).strip()
 MONTHLY_PRICE=os.getenv('MONTHLY_PRICE','').strip()
 
 
@@ -77,19 +77,27 @@ def whop_link(tid,plan=None,fallback=None):
     return fallback
 
 
+SHOW_PACKAGE=os.getenv('SHOW_PACKAGE','0')=='1'          # باقة الـ١٠ توصيات مخفية لحد ما تتغير لـ1
+PROMO_CODE=(os.getenv('PROMO_CODE') or '').strip()   # من متغيرات ريلواي؛ مش موجود أو فاضي = من غير سطر البرومو كود
+
 def send_buy(uid):
     url=whop_link(uid)
     price=os.getenv('PACKAGE_PRICE','50')
     mprice=f' — {MONTHLY_PRICE} دولار' if MONTHLY_PRICE else ''
-    text=(f'اختر طريقة الاشتراك:\n\n'
-          f'📅 الاشتراك الشهري{mprice}\nجميع التوصيات لمدة شهر كامل من لحظة التفعيل.\n\n'
-          f'💳 باقة {PACKAGE_SIZE} توصيات — {price} دولار\nيمكنك شراء أكثر من باقة، ويُضاف رصيدها تلقائيًا بعد الدفع.\n\n'
-          'الدفع آمن عبر Whop.')
+    text='📅 الاشتراك الشهري'+mprice+'\nجميع التوصيات لمدة شهر كامل من لحظة التفعيل.\n\n'
+    if PROMO_CODE:
+        text+=f'🎁 استخدم البرومو كود {PROMO_CODE} للحصول على خصم على الاشتراك الشهري.\n\n'
+    if SHOW_PACKAGE:
+        text=('اختر طريقة الاشتراك:\n\n'+text+
+              f'💳 باقة {PACKAGE_SIZE} توصيات — {price} دولار\nيمكنك شراء أكثر من باقة، ويُضاف رصيدها تلقائيًا بعد الدفع.\n\n')
+    text+='الدفع آمن عبر Whop.'
     if WHOP_MONTHLY_PLAN_ID:
         mbtn={'text':'📅 الاشتراك الشهري','url':whop_link(uid,WHOP_MONTHLY_PLAN_ID,WHOP_MONTHLY_CHECKOUT_URL or None)}
     else:
         mbtn={'text':'📅 الاشتراك الشهري','callback_data':'request:monthly'}
-    send(uid,text,[[mbtn],[{'text':f'💳 باقة {PACKAGE_SIZE} توصيات','url':url}]])
+    kb=[[mbtn]]
+    if SHOW_PACKAGE: kb.append([{'text':f'💳 باقة {PACKAGE_SIZE} توصيات','url':url}])
+    send(uid,text,kb)
 EXPERT_BTN={'text':'🧑‍💼 طلب متابعة مع خبير','callback_data':'expert'}
 MAIN_MENU=[[{'text':'☀️ نظرة قبل الافتتاح','callback_data':'pre'}],
            [{'text':'📈 توصياتي اليوم','callback_data':'today'}, {'text':'📊 نتائج توصياتي','callback_data':'mine'}],
@@ -348,7 +356,8 @@ def check_expiries():
     for tid,paid,monthly in ended:
         if paid:                       # التجربة لما تخلص: مفيش ولا رسالة للعميل
             msg=('انتهى اشتراكك الشهري. يسعدنا استمرارك معنا؛ اضغط «اشترك الآن» لتجديد الاشتراك.' if monthly else
-                 'انتهى رصيدك من التوصيات. يسعدنا استمرارك معنا؛ اضغط «اشترك الآن» لإضافة باقة جديدة.')
+                 ('انتهى رصيدك من التوصيات. يسعدنا استمرارك معنا؛ اضغط «اشترك الآن» لإضافة باقة جديدة.' if SHOW_PACKAGE else
+                 'انتهى رصيدك من التوصيات. يسعدنا استمرارك معنا؛ اضغط «اشترك الآن» للاشتراك الشهري.'))
             try:send(tid,msg,expired_kb())
             except Exception:LOG.warning('expiry notice to %s failed',tid)
         set_expired_commands(tid,True)

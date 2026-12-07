@@ -1,7 +1,7 @@
 """Private event ingestion endpoint and external payment confirmation endpoint.
 No payment link or card form is exposed in Telegram.
 """
-import os, json, hmac, hashlib, base64, time, logging
+import os, re, json, hmac, hashlib, base64, time, logging
 from fastapi import FastAPI, Header, HTTPException, Request as HTTPRequest
 from pydantic import BaseModel, Field
 from sqlalchemy import select
@@ -42,7 +42,7 @@ def create_event(event:Incoming,x_bridge_key:str|None=Header(None)):
         for tid in ids: db.add(Delivery(event_id=row.id,telegram_id=tid))
         low=apply_signal_event(db,event.kind,event.signal_id,ids)
     for tid in low:                     # تنبيه: فاضل توصيتين في الرصيد
-        try:send(tid,'🔔 تبقى في رصيدك توصيتان. يمكنك إضافة باقة جديدة في أي وقت من «💳 اشترك الآن».')
+        try:send(tid,'🔔 تبقى في رصيدك توصيتان. يمكنك الاشتراك الشهري في أي وقت من «💳 اشترك الآن».' if os.getenv('SHOW_PACKAGE','0')!='1' else '🔔 تبقى في رصيدك توصيتان. يمكنك إضافة باقة جديدة في أي وقت من «💳 اشترك الآن».')
         except Exception: pass
     return {'ok':True,'queued':len(ids)}
 
@@ -95,7 +95,7 @@ LOG=logging.getLogger('safwa.whop')
 ADMINS=[int(x) for x in os.getenv('ADMIN_TELEGRAM_IDS','').replace(' ','').split(',') if x.isdigit()]
 PACKAGE_PRICE=float(os.getenv('PACKAGE_PRICE','50'))
 _MCU=(os.getenv('WHOP_MONTHLY_CHECKOUT_URL') or '').strip()
-WHOP_MONTHLY_PLAN_ID=(os.getenv('WHOP_MONTHLY_PLAN_ID') or (_MCU.rstrip('/').split('/')[-1] if _MCU else '')).strip()
+WHOP_MONTHLY_PLAN_ID=(os.getenv('WHOP_MONTHLY_PLAN_ID') or ((re.search(r'plan_[A-Za-z0-9]+',_MCU) or re.search(r'[^/?#]+$',_MCU.split('?')[0].rstrip('/'))).group(0) if _MCU else '')).strip()
 AR_MONTHS=['يناير','فبراير','مارس','أبريل','مايو','يونيو','يوليو','أغسطس','سبتمبر','أكتوبر','نوفمبر','ديسمبر']
 
 
