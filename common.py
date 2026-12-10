@@ -291,7 +291,7 @@ def grant(db, customer, days, kind):
     return customer.access_until
 
 
-CLOSED_KINDS=('target2','breakeven','stop','eod')
+CLOSED_KINDS=('target2','target3','target4','trail','eod_rest','breakeven','stop','eod')
 REPLAY_MARKS=('Replay','replay_','أرشيف إعادة فحص','اختبار تاريخي')
 
 
@@ -318,7 +318,7 @@ def queue_recent_closed(db, telegram_id, limit=4):
                           .order_by(Event.id.asc()).limit(1))
         if not opening or is_replay(opening.payload):continue
         # ناجحة بس: وصلت للهدف الأول على الأقل (من غير وقف الخسارة ولا اللي اتقفلت آخر اليوم من غير هدف)
-        hit=db.scalar(select(Event.id).where(Event.signal_id==sid,Event.kind.in_(('target1','target2'))).limit(1))
+        hit=db.scalar(select(Event.id).where(Event.signal_id==sid,Event.kind.in_(('target1','target2','target3','target4'))).limit(1))
         if not hit:continue
         picked.append((end,opening))
         if len(picked)>=limit:break

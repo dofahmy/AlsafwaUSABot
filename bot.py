@@ -229,6 +229,8 @@ KIND_AR={
     'open':'🟢 مفتوحة — لم تصل إلى هدف أو وقف بعد',
     'target1':'🎯 حققت الهدف الأول',
     'target2':'🎯🎯 حققت الهدف الثاني',
+    'target3':'🎯🎯🎯 حققت الهدف الثالث',
+    'target4':'🏆 حققت الهدف الرابع',
     'breakeven':'🔒 حققت الهدف الأول ثم أُغلق الباقي على سعر الشراء',
     'stop':'⛔ ضربت وقف الخسارة',
     'eod':'🔔 تم إغلاقها نهاية اليوم دون هدف أو وقف',
@@ -265,6 +267,8 @@ def _pct_from_levels(open_text,ev):
     if not entry:return None
     if ev.kind=='target1':p=_num(r'الهدف الأول:\s*([0-9.]+)',open_text)
     elif ev.kind=='target2':p=_num(r'الهدف الثاني:\s*([0-9.]+)',open_text)
+    elif ev.kind=='target3':p=_num(r'الهدف الثالث:\s*([0-9.]+)',open_text)
+    elif ev.kind=='target4':p=_num(r'الهدف الرابع:\s*([0-9.]+)',open_text)
     elif ev.kind=='stop':p=_num(r'وقف الخسارة:\s*([0-9.]+)',open_text)
     elif ev.kind=='breakeven':p=_num(r'الهدف الأول:\s*([0-9.]+)',open_text)   # بيتحسب على الهدف الأول
     else:p=_num(r'آخر سعر\s*([0-9.]+)',ev.payload)
@@ -476,7 +480,7 @@ def mine(tid):
             rows.append((sid,last.kind,pct))
     title=f'📊 نتائج توصياتك — {AR_MONTHS[now.month-1]} {now.year}'
     if not rows:return title+'\n\nلا توجد توصيات على حسابك هذا الشهر حتى الآن.'
-    rank={'target2':0,'breakeven':1,'target1':1,'eod':2,'stop':3,'cancelled':5}
+    rank={'target4':-2,'target3':-1,'target2':0,'breakeven':1,'target1':1,'eod':2,'stop':3,'cancelled':5}
     w=l=0;rets=[];blocks=[]
     days=sorted({r[0].split(':')[0] for r in rows})
     for d in days:
@@ -486,7 +490,9 @@ def mine(tid):
         for sid,k,pct in sorted(day_rows,key=lambda r:(rank.get(r[1],4),r[0].split(':')[2:4])):
             sym=sid.split(':')[1];name=f"{sym} {':'.join(sid.split(':')[2:4])}" if syms.count(sym)>1 else sym
             p=f' ({pct:+.1f}%)' if pct is not None else ''
-            if k=='target2':lines.append(f'✅ {name} — الهدف الثاني{p}');w+=1
+            if k=='target4':lines.append(f'✅ {name} — الهدف الرابع{p}');w+=1
+            elif k=='target3':lines.append(f'✅ {name} — الهدف الثالث{p}');w+=1
+            elif k=='target2':lines.append(f'✅ {name} — الهدف الثاني{p}');w+=1
             elif k in ('target1','breakeven'):lines.append(f'✅ {name} — الهدف الأول{p}');w+=1
             elif k=='stop':lines.append(f'❌ {name} — وقف خسارة{p}');l+=1
             elif k=='eod':lines.append(f'🔔 {name} — تم إغلاقها نهاية اليوم دون هدف أو وقف{p}')
@@ -516,11 +522,11 @@ def _status(db,sid):
     opened=next((e for e in evs if e.kind=='open'),None)
     if not opened:return None,None,None
     last=next((e for e in reversed(evs) if e.kind in KIND_AR),opened)
-    pct=(_pct(last.payload) or _pct_from_levels(opened.payload,last)) if last.kind in ('target1','target2','breakeven','stop','eod') else None
+    pct=(_pct(last.payload) or _pct_from_levels(opened.payload,last)) if last.kind in ('target1','target2','target3','target4','breakeven','stop','eod') else None
     return opened,last,pct
 
 
-SHORT_AR={'target2':'🎯🎯 الهدف الثاني','breakeven':'🔒 الهدف الأول ثم سعر الشراء','stop':'⛔ وقف الخسارة',
+SHORT_AR={'target4':'🏆 الهدف الرابع','target3':'🎯🎯🎯 الهدف الثالث','target2':'🎯🎯 الهدف الثاني','breakeven':'🔒 الهدف الأول ثم سعر الشراء','stop':'⛔ وقف الخسارة',
           'eod':'🔔 أُغلقت نهاية اليوم','cancelled':'🚫 ملغية لعدم التفعيل'}
 
 
@@ -807,7 +813,7 @@ def sample_harvest():
             if not opened or is_replay(opened.payload) or pct is None:continue
             rows.append((sid.split(':')[0],sid.split(':')[1],last.kind,pct))
     wins,days=[],set()
-    for pref in (('target2',),('target1','breakeven')):          # الهدف التاني الأول، وبعدين الأول
+    for pref in (('target4','target3'),('target2',),('target1','breakeven')):          # الهدف التاني الأول، وبعدين الأول
         for d,sym,k,pct in rows:
             if len(wins)>=4:break
             if k in pref and d not in days:
@@ -820,7 +826,7 @@ def sample_harvest():
     for d,sym,k,pct in picked:
         try:dd=datetime.strptime(d,'%Y-%m-%d').strftime('%d/%m')
         except Exception:dd=d
-        what={'target2':'✅ {s} ({d}) — الهدف الثاني','target1':'✅ {s} ({d}) — الهدف الأول',
+        what={'target4':'✅ {s} ({d}) — الهدف الرابع','target3':'✅ {s} ({d}) — الهدف الثالث','target2':'✅ {s} ({d}) — الهدف الثاني','target1':'✅ {s} ({d}) — الهدف الأول',
               'breakeven':'✅ {s} ({d}) — الهدف الأول','stop':'❌ {s} ({d}) — وقف خسارة'}[k]
         lines.append(what.format(s=sym,d=dd)+f' ({pct:+.1f}%)')
     return '📊 حصاد بعض توصيات بوت الصفوة للسوق الأمريكي\n\n'+'\n'.join(lines)
