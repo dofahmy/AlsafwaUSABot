@@ -791,7 +791,8 @@ def start_trial_now(tid):
         db.add(req)
     set_expired_commands(tid,False)
     who,_=_who(tid)
-    _notify_admins(f'🎁 تجربة مجانية اتفعّلت تلقائيًا\nالعميل: {who}\nالـ ID: {tid}',tid=tid)
+    if os.environ.get('NOTIFY_TRIALS','0')=='1':   # رسالة للأدمن مع كل تجربة جديدة — مقفولة إلا لو المتغير = 1
+        _notify_admins(f'🎁 تجربة مجانية اتفعّلت تلقائيًا\nالعميل: {who}\nالـ ID: {tid}',tid=tid)
     return True
 
 
