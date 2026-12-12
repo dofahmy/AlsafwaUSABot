@@ -6,6 +6,7 @@ from common import (Session, CustomerInfo, BLOCK_MARKS, mark_blocked, unmark_blo
                     grant, active, utcnow, Credit, credit, eligible, start_trial, add_credits, has_purchased, TRIAL_WINS, PACKAGE_SIZE,
                     TrialPhone, CreditLedger, ExpertRequest, MonthlySub, monthly_until, grant_month, stop_month)
 from telegram_api import call,send,send_photo,send_document,send_markup
+from i18n_signals import localize
 LOG=logging.getLogger('rajih.bot')
 logging.basicConfig(level=logging.INFO)
 ADMINS={int(s) for s in os.getenv('ADMIN_TELEGRAM_IDS','').replace(' ','').split(',') if s.isdigit()}
@@ -1575,6 +1576,9 @@ def deliver():
                     row=write.get(Delivery,did);row.status='skipped'
                 continue
             message=ev.payload
+            if os.environ.get('SIGNAL_LANG_AUTO','1')!='0':   # التوصية بلغة تطبيق العميل (فارسي/إسباني/روسي/إنجليزي)
+                ci=db.get(CustomerInfo,d.telegram_id)
+                message=localize(message,ci.lang if ci else None)
         try:
             send(d.telegram_id,message)
             with Session.begin() as write:

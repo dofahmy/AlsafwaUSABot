@@ -1,10 +1,16 @@
-import os, json, requests, logging
+import os, json, time, requests, logging
 TOKEN=os.getenv('CUSTOMER_BOT_TOKEN','')
 LOG=logging.getLogger(__name__)
 
 def call(method, payload=None, timeout=30):
     if not TOKEN: raise RuntimeError('CUSTOMER_BOT_TOKEN missing')
-    r=requests.post(f'https://api.telegram.org/bot{TOKEN}/{method}',json=payload or {},timeout=timeout)
+    for i in range(3):   # انقطاع لحظي في الاتصال (قبل ما الطلب يوصل): نحاول تاني مرتين
+        try:
+            r=requests.post(f'https://api.telegram.org/bot{TOKEN}/{method}',json=payload or {},timeout=timeout)
+            break
+        except requests.exceptions.ConnectionError:
+            if i==2 or method=='getUpdates':raise
+            time.sleep(1+i)
     if not r.ok:   # من غير ما التوكن يظهر في اللوج
         raise RuntimeError(f'Telegram {method}: {r.status_code} {r.text[:200]}')
     data=r.json()
