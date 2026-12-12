@@ -302,7 +302,31 @@ def subscribe_kb():
 
 def expired_kb():
     """العميل اللي تجربته أو رصيده خلص: زرار الاشتراك وزرار خدمة العملاء بس."""
-    return [[SUBSCRIBE_BTN],[EXPERT_BTN]]+support_kb()
+    return [[SUBSCRIBE_BTN],[EXPERT_BTN]]          # اللي اشتراكه خلص ما بقاش مشترك مدفوع، فمافيش زرار خدمة العملاء
+
+
+SUPPORT_PAID_ONLY=os.getenv('SUPPORT_PAID_ONLY','1')!='0'
+SUPPORT_ONLY_PAID_TEXT=('🎧 خدمة العملاء متاحة للمشتركين فقط.\n'
+                        'اشترك من «💳 اشترك الآن» لتتمكن من التواصل مع فريق الصفوة، '
+                        'أو اضغط «🧑\u200d💼 استشر خبيرًا — 1$» لسؤال خبير.')
+_SUPPORT_NOTICE={}
+
+
+def can_contact(uid):
+    """خدمة العملاء للمشتركين المدفوعين اللي اشتراكهم شغال بس (مش التجربة المجانية ولا اللي اشتراكه خلص)."""
+    if not SUPPORT_PAID_ONLY or uid in ADMINS:return True
+    try:
+        with Session() as db:
+            return has_purchased(db,uid) and active(db.get(Customer,uid))
+    except Exception:
+        LOG.exception('can_contact %s',uid);return False
+
+
+def support_only_paid(uid,quiet=False):
+    """رد على غير المشترك؛ مع quiet بيترد مرة واحدة كل نص ساعة بس علشان الرسايل الكتير ما يترد عليها كلها."""
+    if quiet and time.time()-_SUPPORT_NOTICE.get(uid,0)<1800:return
+    _SUPPORT_NOTICE[uid]=time.time()
+    send(uid,SUPPORT_ONLY_PAID_TEXT,[[SUBSCRIBE_BTN],[EXPERT_BTN]])
 
 
 def support_kb():
@@ -444,6 +468,8 @@ def reset_customer(tid):
 
 def contact(uid):
     """خدمة العملاء: زرار يفتح محادثة حساب الدعم، أو أي رسالة يكتبها العميل بتتحول للإدارة."""
+    if not can_contact(uid):
+        support_only_paid(uid);return
     expired=expired_state(uid)
     if SUPPORT_USERNAME:
         send(uid,'للتواصل مع خدمة عملاء الصفوة، اضغط الزر التالي لفتح المحادثة مع ممثلنا.',
@@ -1359,9 +1385,11 @@ def process(update):
                 r=subscribe_now(who_id)
                 if r:send(who_id,r,None)
             elif text and not text.startswith('/'):
-                w,_=_who(who_id)
-                _notify_admins(f'✉️ رسالة من عميل (اشتراكه منتهي)\nالعميل: {w}\nالـ ID: {who_id}\n\n{text[:1500]}\n\nللرد: /r {who_id} الرسالة',tid=who_id)
-                send(who_id,ended_short(state)+'\nاضغط «اشترك الآن» لإتمام الاشتراك.',expired_kb())
+                if can_contact(who_id):
+                    w,_=_who(who_id)
+                    _notify_admins(f'✉️ رسالة من عميل (اشتراكه منتهي)\nالعميل: {w}\nالـ ID: {who_id}\n\n{text[:1500]}\n\nللرد: /r {who_id} الرسالة',tid=who_id)
+                    send(who_id,ended_short(state)+'\nاضغط «اشترك الآن» لإتمام الاشتراك.',expired_kb())
+                else:support_only_paid(who_id,quiet=True)
             else:
                 send(who_id,ended_short(state),expired_kb())
             return
@@ -1533,6 +1561,8 @@ def process(update):
             return
         # أي رسالة من عميل (غير /start) بتتحول للإدارة، زي رقم الواتساب
         if text and not text.startswith('/') and uid not in ADMINS:
+            if not can_contact(uid):            # غير المشترك: رسالته ما بتتحولش للإدارة
+                support_only_paid(uid,quiet=True);return
             who,_=_who(uid)
             _notify_admins(f'✉️ رسالة من عميل\nالعميل: {who}\nالـ ID: {uid}\n\n{text[:1500]}\n\nللرد: /r {uid} الرسالة',tid=uid)
             send(uid,'✅ وصلت رسالتك إلى فريق الصفوة، وسنرد عليك في أقرب وقت.',MAIN_MENU)

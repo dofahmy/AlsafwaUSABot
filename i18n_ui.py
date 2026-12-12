@@ -193,6 +193,11 @@ PHRASES = {
                                           "Toma decisiones de inversión más informadas.", "Принимайте более взвешенные инвестиционные решения."),
     "👇 استشر خبيرًا الآن بدولار واحد فقط!": T("👇 Consult an Expert Now for Just $1!", "👇 همین حالا فقط با ۱ دلار با کارشناس مشاوره کنید!",
                                              "👇 ¡Consulta a un experto ahora por solo 1 $!", "👇 Проконсультируйтесь с экспертом сейчас всего за $1!"),
+    "🎧 خدمة العملاء متاحة للمشتركين فقط.\nاشترك من «💳 اشترك الآن» لتتمكن من التواصل مع فريق الصفوة، أو اضغط «🧑\u200d💼 استشر خبيرًا — 1$» لسؤال خبير.": T(
+        "🎧 Customer support is available to subscribers only.\nSubscribe from “💳 Subscribe now” to contact the Al-Safwa team, or tap “🧑\u200d💼 Consult an Expert — $1” to ask an expert.",
+        "🎧 پشتیبانی مشتریان فقط برای مشترکان در دسترس است.\nبرای ارتباط با تیم الصفوه از «💳 اکنون مشترک شوید» اشتراک بگیرید، یا برای پرسیدن از کارشناس «🧑\u200d💼 مشاوره با کارشناس — ۱ دلار» را بزنید.",
+        "🎧 La atención al cliente está disponible solo para suscriptores.\nSuscríbete desde «💳 Suscríbete ahora» para contactar con el equipo de Al-Safwa, o pulsa «🧑\u200d💼 Consulta a un experto — 1 $» para preguntar a un experto.",
+        "🎧 Поддержка доступна только подписчикам.\nОформите подписку через «💳 Подписаться», чтобы связаться с командой Al-Safwa, или нажмите «🧑\u200d💼 Консультация эксперта — $1», чтобы задать вопрос эксперту."),
     # الأزرار والقايمة
     "💳 اشترك الآن": T("💳 Subscribe now", "💳 اکنون مشترک شوید", "💳 Suscríbete ahora", "💳 Подписаться"),
     "🧑‍💼 طلب متابعة مع خبير": T("🧑‍💼 Talk to an expert", "🧑‍💼 درخواست مشاوره با کارشناس",
