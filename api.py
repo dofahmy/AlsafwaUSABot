@@ -93,6 +93,10 @@ def confirmed_payment(x:ExternalConfirmation,x_payment_bridge_key:str|None=Heade
 # ---------------- Whop: الدفع بيضيف رصيد لوحده ----------------
 LOG=logging.getLogger('safwa.whop')
 ADMINS=[int(x) for x in os.getenv('ADMIN_TELEGRAM_IDS','').replace(' ','').split(',') if x.isdigit()]
+if os.environ.get('UI_LANG_AUTO','1')!='0':        # رسايل الدفع والرصيد للعميل بلغة تطبيقه
+    import i18n_ui, telegram_api
+    from common import CustomerInfo
+    telegram_api.set_localizer(i18n_ui.Localizer(ADMINS,Session,CustomerInfo))
 PACKAGE_PRICE=float(os.getenv('PACKAGE_PRICE','50'))
 _MCU=(os.getenv('WHOP_MONTHLY_CHECKOUT_URL') or '').strip()
 WHOP_MONTHLY_PLAN_ID=(os.getenv('WHOP_MONTHLY_PLAN_ID') or ((re.search(r'plan_[A-Za-z0-9]+',_MCU) or re.search(r'[^/?#]+$',_MCU.split('?')[0].rstrip('/'))).group(0) if _MCU else '')).strip()

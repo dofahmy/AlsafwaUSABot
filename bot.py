@@ -7,9 +7,14 @@ from common import (Session, CustomerInfo, BLOCK_MARKS, mark_blocked, unmark_blo
                     TrialPhone, CreditLedger, ExpertRequest, MonthlySub, monthly_until, grant_month, stop_month)
 from telegram_api import call,send,send_photo,send_document,send_markup
 from i18n_signals import localize
+import i18n_ui
+import telegram_api
 LOG=logging.getLogger('rajih.bot')
 logging.basicConfig(level=logging.INFO)
 ADMINS={int(s) for s in os.getenv('ADMIN_TELEGRAM_IDS','').replace(' ','').split(',') if s.isdigit()}
+UI_LANG_AUTO=os.environ.get('UI_LANG_AUTO','1')!='0'      # واجهة البوت بلغة تطبيق العميل
+LOC=i18n_ui.Localizer(ADMINS,Session,CustomerInfo)
+if UI_LANG_AUTO:telegram_api.set_localizer(LOC)
 TRIAL_DAYS=int(os.getenv('TRIAL_DAYS','3'))
 TRIAL_SESSIONS=int(os.getenv('TRIAL_SESSIONS','2'))     # التجربة المجانية = عدد جلسات تداول
 from datetime import timedelta
@@ -135,7 +140,7 @@ SUPPORT_USERNAME=os.getenv('SUPPORT_USERNAME','').lstrip('@')
 # الكلام اللي بيظهر لأي حد يفتح البوت قبل ما يدوس «ابدأ» (تحت صورة المدخل)
 BOT_DESCRIPTION="""👑 الصفوة | توصيات لحظية على الأسهم الأمريكية
 
-🎯 توصيات بسعر شراء وهدفين ووقف خسارة واضح
+🎯 توصيات بسعر شراء وأهداف واضحة ووقف خسارة
 ⚡ تنبيهات فورية عند التفعيل وتحقق الأهداف أو الوقف
 ☀️ نظرة يومية قبل افتتاح السوق الأمريكي
 🛡️ مستوى مخاطرة مع كل توصية وإدارة واضحة للمراكز
@@ -162,7 +167,7 @@ def save_profile(frm):
             if not ci:ci=CustomerInfo(telegram_id=tid);db.add(ci)
             ci.first_name=(frm.get('first_name') or '')[:128] or None
             ci.last_name=(frm.get('last_name') or '')[:128] or None
-            if frm.get('language_code'):ci.lang=frm['language_code'][:16]
+            if frm.get('language_code'):ci.lang=frm['language_code'][:16];LOC.remember(tid,ci.lang)
             ci.premium=bool(frm.get('is_premium'))
             ci.updated_at=utcnow()
         _PROFILE_SEEN[tid]=key
@@ -328,7 +333,9 @@ def ended_short(state):
 def set_expired_commands(uid,expired):
     """العميل اللي اشتراكه خلص: قايمة الأوامر بتاعته بتبقى «بدء الاستخدام» و«خدمة العملاء» بس."""
     try:
-        if expired:call('setMyCommands',{'commands':EXPIRED_COMMANDS,'scope':{'type':'chat','chat_id':uid}})
+        lang=LOC.lang(uid) if UI_LANG_AUTO else None
+        cmds=i18n_ui.commands(EXPIRED_COMMANDS,lang) if lang else EXPIRED_COMMANDS
+        if expired:call('setMyCommands',{'commands':cmds,'scope':{'type':'chat','chat_id':uid}})
         else:call('deleteMyCommands',{'scope':{'type':'chat','chat_id':uid}})
     except Exception:LOG.warning('chat commands for %s failed',uid)
 
@@ -561,8 +568,8 @@ def mine_today(tid):
             e,t1,t2,sl=g(r'سعر (?:الدخول|الشراء)'),g('الهدف الأول'),g('الهدف الثاني'),g('وقف الخسارة')
             f=lambda x:x or '—'
             if k=='target1':
-                line=f'🔷 {name} — 🎯 حقق الهدف الأول ({pct:+.2f}%)\n     الباقي: هدف {f(t2)} | الوقف عند الشراء {f(e)}' if pct is not None else \
-                     f'🔷 {name} — 🎯 حقق الهدف الأول\n     الباقي: هدف {f(t2)} | الوقف عند الشراء {f(e)}'
+                line=f'🔷 {name} — 🎯 حقق الهدف الأول ({pct:+.2f}%)\n     الباقي: هدف {f(t2)} | الوقف {f(sl)}' if pct is not None else \
+                     f'🔷 {name} — 🎯 حقق الهدف الأول\n     الباقي: هدف {f(t2)} | الوقف {f(sl)}'
             else:
                 wait=' ⏳ بانتظار التفعيل' if (k=='open' and '⏳' in (o or '')) else ''
                 line=f'🔷 {name} — شراء {f(e)} | هدف {f(t1)} / {f(t2)} | وقف {f(sl)}{wait}'
@@ -1373,7 +1380,7 @@ def process(update):
         if response is None:                    # البوت بعت رسالته بنفسه (زي طلب رقم الموبايل)
             call('answerCallbackQuery',{'callback_query_id':cb['id']});return
         if isinstance(response,tuple):response,kb=response
-        call('answerCallbackQuery',{'callback_query_id':cb['id'],'text':response[:190],'show_alert':False})
+        call('answerCallbackQuery',{'callback_query_id':cb['id'],'text':LOC.text(uid,response)[:190] if UI_LANG_AUTO else response[:190],'show_alert':False})
         send(uid,response,kb)
         return
     if msg and msg['chat']['type']=='private':
@@ -1580,7 +1587,7 @@ def deliver():
                 ci=db.get(CustomerInfo,d.telegram_id)
                 message=localize(message,ci.lang if ci else None)
         try:
-            send(d.telegram_id,message)
+            send(d.telegram_id,message,raw=True)
             with Session.begin() as write:
                 row=write.get(Delivery,did);row.status='sent';row.sent_at=utcnow()
             time.sleep(.07)
@@ -1604,10 +1611,20 @@ def main():
     if not os.getenv('CUSTOMER_BOT_TOKEN'):raise RuntimeError('Set CUSTOMER_BOT_TOKEN')
     call('deleteWebhook',{'drop_pending_updates':False})
     try:
-        call('setMyCommands',{'commands':BOT_COMMANDS})
         call('setChatMenuButton',{'menu_button':{'type':'commands'}})
-        call('setMyDescription',{'description':BOT_DESCRIPTION})
-        call('setMyShortDescription',{'short_description':BOT_SHORT_DESCRIPTION})
+        if UI_LANG_AUTO:
+            # من غير لغة = أي لغة تانية ← إنجليزي، والعربي والفارسي والإسباني والروسي كل واحد بلغته
+            for code,lang in ((None,'en'),('ar',None),('fa','fa'),('es','es'),('ru','ru')):
+                x={'language_code':code} if code else {}
+                call('setMyCommands',{'commands':i18n_ui.commands(BOT_COMMANDS,lang) if lang else BOT_COMMANDS,**x})
+                call('setMyDescription',{'description':i18n_ui.DESCRIPTION[lang] if lang else BOT_DESCRIPTION,**x})
+                call('setMyShortDescription',{'short_description':i18n_ui.SHORT_DESCRIPTION[lang] if lang else BOT_SHORT_DESCRIPTION,**x})
+        else:
+            for code in (None,'ar','fa','es','ru'):     # نشيل أي ترجمة قديمة
+                x={'language_code':code} if code else {}
+                call('setMyCommands',{'commands':BOT_COMMANDS,**x})
+                call('setMyDescription',{'description':BOT_DESCRIPTION,**x})
+                call('setMyShortDescription',{'short_description':BOT_SHORT_DESCRIPTION,**x})
     except Exception:LOG.exception('Cannot set bot commands')
     for a in ADMINS:                        # زرار Menu عند الإدارة: أوامر الإدارة
         try:call('setMyCommands',{'commands':ADMIN_COMMANDS,'scope':{'type':'chat','chat_id':a}})

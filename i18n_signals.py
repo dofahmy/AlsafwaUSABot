@@ -232,6 +232,15 @@ def _fill(tmpl, m, lang):
     return out
 
 
+def localize_raw(text, lang, p0="", p1=""):
+    """قواعد التوصيات بس (من غير التأكد)، وكل جزء اتترجم بيتحط بين p0 و p1."""
+    out = text
+    for rx, t in _COMPILED:
+        if lang in t:
+            out = rx.sub(lambda m: p0 + _fill(t[lang], m, lang) + p1, out)
+    return out
+
+
 def localize(text, code):
     """الرسالة بلغة العميل، أو العربي زي ما هو لو اللغة عربي أو لو الترجمة ما غطتش الرسالة كلها."""
     lang = lang_of(code)
