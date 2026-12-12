@@ -116,7 +116,8 @@ def send_buy(uid):
     kb=[[mbtn]]
     if SHOW_PACKAGE: kb.append([{'text':f'💳 باقة {PACKAGE_SIZE} توصيات','url':url}])
     send(uid,text,kb,entities=ents or None)
-EXPERT_BTN={'text':'🧑‍💼 طلب متابعة مع خبير','callback_data':'expert'}
+EXPERT_BTN={'text':'🧑‍💼 استشر خبيرًا — 1$','callback_data':'expert'}
+EXPERT_URL=os.getenv('EXPERT_URL','https://whop.com/t-fb19/only-1-per-consultation/')
 MAIN_MENU=[[{'text':'☀️ نظرة قبل الافتتاح','callback_data':'pre'}],
            [{'text':'📈 توصياتي اليوم','callback_data':'today'}, {'text':'📊 نتائج توصياتي','callback_data':'mine'}],
            [SUBSCRIBE_BTN],
@@ -132,7 +133,7 @@ BOT_COMMANDS=[
     {'command':'mine','description':'نتائج توصياتي هذا الشهر'},
     {'command':'subscribe','description':'الاشتراك الآن'},
     {'command':'account','description':'بيانات اشتراكي'},
-    {'command':'expert','description':'طلب متابعة مع خبير'},
+    {'command':'expert','description':'استشر خبيرًا مقابل 1$'},
     {'command':'contact','description':'خدمة العملاء'},
 ]
 SUPPORT_USERNAME=os.getenv('SUPPORT_USERNAME','').lstrip('@')
@@ -291,7 +292,7 @@ def _fmt_day(d):
     return d.strftime('%d/%m')
 
 
-EXPIRED_COMMANDS=[{'command':'subscribe','description':'اشترك الآن'},{'command':'expert','description':'طلب متابعة مع خبير'},
+EXPIRED_COMMANDS=[{'command':'subscribe','description':'اشترك الآن'},{'command':'expert','description':'استشر خبيرًا مقابل 1$'},
                   {'command':'contact','description':'خدمة العملاء'}]
 
 
@@ -734,18 +735,25 @@ def wa_number(text):
     return d if d.isdigit() and 8<=len(d)<=15 and not d.startswith('0') else None
 
 
+EXPERT_HEAD='💵 دولار واحد فقط لكل استشارة!'
+
+
 def expert_request(uid):
-    """طلب متابعة مع خبير: إشعار للإدارة، وبنطلب من العميل رقمه (مشاركة رقم تيليجرام أو رقم واتساب بكود الدولة)."""
-    with Session.begin() as db:
-        db.add(ExpertRequest(telegram_id=uid))
-    _AWAIT_WA[uid]=time.time()
-    who,u=_who(uid)
-    kb=[[{'text':'💬 تواصل مع العميل على تيليجرام','url':f'https://t.me/{u}'}]] if u else None
-    _notify_admins(f'🧑‍💼 طلب متابعة مع خبير\nالعميل: {who}\nالـ ID: {uid}\n\nللرد من البوت: /r {uid} الرسالة',kb,tid=uid)
-    send_markup(uid,'🧑‍💼 وصل طلبك للمتابعة مع خبير من فريق الصفوة ✅\n\n'
-                    'حتى يتواصل معك الخبير:\n'
-                    '📱 اضغط زر «📱 مشاركة رقمي» بالأسفل لمشاركة رقم تيليجرام،\n'
-                    '💬 أو اكتب رقم واتساب مع كود الدولة، مثال: \u200e+201001234567',PHONE_KB)
+    """استشارة خبير مدفوعة (1$): شرح الخدمة وزرار بيفتح صفحة الدفع على Whop."""
+    head='🧑\u200d💼 استشر خبير الصفوة\n'
+    text=(head+EXPERT_HEAD+'\n\n'
+          'احصل على توجيه استثماري مخصص مباشرة من خبرائنا في سوق الأسهم.\n\n'
+          'اسأل خبراءنا عن:\n'
+          '📊 محفظتك الاستثمارية\n'
+          '📈 أي سهم تملكه أو تنوي شراءه\n'
+          '💰 استراتيجيتك الاستثمارية\n'
+          '🌐 حالة السوق الحالية والفرص المتاحة\n\n'
+          'اتخذ قرارات استثمارية أكثر وعيًا.\n'
+          '👇 استشر خبيرًا الآن بدولار واحد فقط!')
+    u16=lambda t:len(t.encode('utf-16-le'))//2
+    ents=[{'type':'bold','offset':u16(head),'length':u16(EXPERT_HEAD)}]
+    kb=[[{'text':'🧑\u200d💼 استشر خبيرًا — 1$','url':EXPERT_URL}],[{'text':'⬅️ القائمة','callback_data':'menu'}]]
+    send(uid,text,kb,entities=ents)
 
 
 def on_whatsapp(uid,num):

@@ -165,6 +165,34 @@ PATTERNS = [
 
 # ---------- ٣) عبارات ثابتة ----------
 PHRASES = {
+    # استشارة الخبير (1$)
+    "🧑\u200d💼 استشر خبيرًا — 1$": T("🧑\u200d💼 Consult an Expert — $1", "🧑\u200d💼 مشاوره با کارشناس — ۱ دلار",
+                                    "🧑\u200d💼 Consulta a un experto — 1 $", "🧑\u200d💼 Консультация эксперта — $1"),
+    "استشر خبيرًا مقابل 1$": T("Consult an expert for $1", "مشاوره با کارشناس با ۱ دلار", "Consulta a un experto por 1 $",
+                               "Консультация эксперта за $1"),
+    "🧑\u200d💼 استشر خبير الصفوة\n": T("🧑\u200d💼 Consult an Al-Safwa Expert\n", "🧑\u200d💼 مشاوره با کارشناس الصفوه\n",
+                                       "🧑\u200d💼 Consulta a un experto de Al-Safwa\n", "🧑\u200d💼 Консультация эксперта Al-Safwa\n"),
+    "💵 دولار واحد فقط لكل استشارة!": T("💵 ONLY $1 PER CONSULTATION!", "💵 فقط ۱ دلار برای هر مشاوره!",
+                                       "💵 ¡SOLO 1 $ POR CONSULTA!", "💵 ВСЕГО $1 ЗА КОНСУЛЬТАЦИЮ!"),
+    "احصل على توجيه استثماري مخصص مباشرة من خبرائنا في سوق الأسهم.": T(
+        "Get personalized investment guidance directly from our stock market experts.",
+        "راهنمایی سرمایه‌گذاری اختصاصی را مستقیماً از کارشناسان بازار سهام ما دریافت کنید.",
+        "Recibe orientación de inversión personalizada directamente de nuestros expertos en bolsa.",
+        "Получите персональные инвестиционные рекомендации напрямую от наших экспертов фондового рынка."),
+    "اسأل خبراءنا عن:": T("Ask our experts about:", "از کارشناسان ما بپرسید درباره:", "Pregunta a nuestros expertos sobre:",
+                          "Спросите наших экспертов о:"),
+    "📊 محفظتك الاستثمارية": T("📊 Your investment portfolio", "📊 سبد سرمایه‌گذاری شما", "📊 Tu cartera de inversión",
+                              "📊 Вашем инвестиционном портфеле"),
+    "📈 أي سهم تملكه أو تنوي شراءه": T("📈 Any stock you own or plan to buy", "📈 هر سهمی که دارید یا قصد خرید آن را دارید",
+                                      "📈 Cualquier acción que tengas o pienses comprar", "📈 Любой акции, которая у вас есть или которую вы планируете купить"),
+    "💰 استراتيجيتك الاستثمارية": T("💰 Your investment strategy", "💰 استراتژی سرمایه‌گذاری شما", "💰 Tu estrategia de inversión",
+                                   "💰 Вашей инвестиционной стратегии"),
+    "🌐 حالة السوق الحالية والفرص المتاحة": T("🌐 Current market conditions and opportunities", "🌐 وضعیت فعلی بازار و فرصت‌ها",
+                                             "🌐 La situación actual del mercado y las oportunidades", "🌐 Текущей ситуации на рынке и возможностях"),
+    "اتخذ قرارات استثمارية أكثر وعيًا.": T("Make more informed investment decisions.", "تصمیم‌های سرمایه‌گذاری آگاهانه‌تری بگیرید.",
+                                          "Toma decisiones de inversión más informadas.", "Принимайте более взвешенные инвестиционные решения."),
+    "👇 استشر خبيرًا الآن بدولار واحد فقط!": T("👇 Consult an Expert Now for Just $1!", "👇 همین حالا فقط با ۱ دلار با کارشناس مشاوره کنید!",
+                                             "👇 ¡Consulta a un experto ahora por solo 1 $!", "👇 Проконсультируйтесь с экспертом сейчас всего за $1!"),
     # الأزرار والقايمة
     "💳 اشترك الآن": T("💳 Subscribe now", "💳 اکنون مشترک شوید", "💳 Suscríbete ahora", "💳 Подписаться"),
     "🧑‍💼 طلب متابعة مع خبير": T("🧑‍💼 Talk to an expert", "🧑‍💼 درخواست مشاوره با کارشناس",
