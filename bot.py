@@ -1610,40 +1610,103 @@ def _deliver_historical_old():
             elif ' 429 ' in err:
                 break
 
-def deliver():
+DELIVER_RATE=float(os.getenv('DELIVER_RATE','25'))      # رسالة في الثانية (حد تيليجرام للبوت حوالي ٣٠)
+DELIVER_WORKERS=int(os.getenv('DELIVER_WORKERS','8'))
+
+
+class _Rate:
+    """حد السرعة لكل الإرسال مع بعض (مشترك بين كل الخيوط)."""
+    def __init__(self,per_sec):
+        import threading
+        self.gap=1.0/max(per_sec,1);self.next=0.0;self.lock=threading.Lock()
+    def wait(self):
+        with self.lock:
+            now=time.time();t=max(now,self.next);self.next=t+self.gap
+        if t>now:time.sleep(t-now)
+
+
+_RATE=_Rate(DELIVER_RATE)
+_PAUSE_UNTIL=[0.0]
+
+
+def _send_one(tid,text):
+    """بيرجّع (الحالة، الخطأ): sent / failed (نهائي) / queued (يتحاول تاني) / blocked."""
+    if time.time()<_PAUSE_UNTIL[0]:return 'queued',''
+    _RATE.wait()
+    try:
+        send(tid,text,raw=True);return 'sent',''
+    except Exception as e:
+        err=str(e)[:300]
+        if any(m in err for m in BLOCK_MARKS):return 'blocked',err
+        if ' 429 ' in err:
+            m=re.search(r'retry_after\D+(\d+)',err)
+            _PAUSE_UNTIL[0]=time.time()+(int(m.group(1)) if m else 5)
+            return 'queued',err
+        if any(x in err for x in (' 403 ',' 400 ','blocked','chat not found','deactivated')):return 'failed',err
+        return 'queued',err
+
+
+def deliver(limit=400):
+    """إرسال التوصيات للعملاء بسرعة: كذا رسالة مع بعض (حوالي ٢٥ في الثانية)، بدل واحدة واحدة.
+    ترتيب كل عميل محفوظ: كل دفعة فيها رسالة واحدة بس لكل عميل (الأقدم الأول).
+    بيرجّع عدد الرسايل اللي اتعاملت."""
+    from concurrent.futures import ThreadPoolExecutor
     with Session() as db:
-        ids=list(db.scalars(select(Delivery.id).where(Delivery.status=='queued').order_by(Delivery.id).limit(35)).all())
-    for did in ids:
-        with Session() as db:
-            d=db.get(Delivery,did);ev=db.get(Event,d.event_id);c=db.get(Customer,d.telegram_id)
-            if not c or d.telegram_id in blocked_ids(db):
-                with Session.begin() as write:
-                    row=write.get(Delivery,did);row.status='skipped'
-                continue
-            message=ev.payload
-            if os.environ.get('SIGNAL_LANG_AUTO','1')!='0':   # التوصية بلغة تطبيق العميل (فارسي/إسباني/روسي/إنجليزي)
-                ci=db.get(CustomerInfo,d.telegram_id)
-                message=localize(message,ci.lang if ci else None)
+        rows=db.execute(select(Delivery.id,Delivery.event_id,Delivery.telegram_id).where(Delivery.status=='queued')
+                        .order_by(Delivery.id).limit(limit*3)).all()
+        if not rows:return 0
+        seen,batch=set(),[]
+        for did,eid,tid in rows:             # رسالة واحدة لكل عميل في الدفعة ← الترتيب عنده مضمون
+            if tid in seen:continue
+            seen.add(tid);batch.append((did,eid,tid))
+            if len(batch)>=limit:break
+        blocked=blocked_ids(db)
+        tids=[t for _,_,t in batch];eids={e for _,e,_ in batch}
+        known=set(db.scalars(select(Customer.telegram_id).where(Customer.telegram_id.in_(tids))).all())
+        langs=dict(db.execute(select(CustomerInfo.telegram_id,CustomerInfo.lang).where(CustomerInfo.telegram_id.in_(tids))).all())
+        payload=dict(db.execute(select(Event.id,Event.payload).where(Event.id.in_(eids))).all())
+    auto=os.environ.get('SIGNAL_LANG_AUTO','1')!='0'
+    cache={}
+    def text_for(eid,tid):
+        lang=langs.get(tid) if auto else 'ar'
+        key=(eid,(lang or '')[:2])
+        if key not in cache:cache[key]=localize(payload.get(eid,''),lang) if auto else payload.get(eid,'')
+        return cache[key]
+    jobs,results=[],{}
+    for did,eid,tid in batch:
+        if tid not in known or tid in blocked:results[did]=('skipped','')
+        else:jobs.append((did,tid,text_for(eid,tid)))
+    with ThreadPoolExecutor(max_workers=DELIVER_WORKERS) as ex:
+        for did,res in zip([j[0] for j in jobs],ex.map(lambda j:_send_one(j[1],j[2]),jobs)):
+            results[did]=res
+    newly_blocked=[]
+    with Session.begin() as write:
+        now=utcnow()
+        for did,(st,err) in results.items():
+            row=write.get(Delivery,did)
+            if st=='sent':row.status='sent';row.sent_at=now;row.error=None
+            elif st in ('failed','blocked'):row.status='failed';row.error=err
+            elif st=='skipped':row.status='skipped'
+            elif err:row.error=err
+            if st=='blocked':newly_blocked.append(row.telegram_id)
+    for tid in newly_blocked:
+        mark_blocked(tid);LOG.info('customer %s blocked the bot; stopped sending',tid)
+    errs=[e for s_,e in results.values() if s_=='queued' and e]
+    if errs:LOG.warning('deliver: %s messages will retry (%s)',len(errs),errs[0][:150])
+    sent=sum(1 for s_,_ in results.values() if s_=='sent')
+    if sent>=50:LOG.info('deliver: sent %s messages',sent)
+    return len(results)
+
+
+def _deliver_loop():
+    """خيط لوحده للإرسال، علشان استقبال رسايل العملاء ما يأخّرش التوصيات ولا العكس."""
+    while True:
         try:
-            send(d.telegram_id,message,raw=True)
-            with Session.begin() as write:
-                row=write.get(Delivery,did);row.status='sent';row.sent_at=utcnow()
-            time.sleep(.07)
-        except Exception as e:
-            err=str(e)[:300]
-            if any(m in err for m in BLOCK_MARKS):
-                mark_blocked(d.telegram_id)
-                LOG.info('customer %s blocked the bot; stopped sending',d.telegram_id)
-            else:
-                LOG.warning('deliver %s to %s: %s',did,d.telegram_id,err[:150])
-            # عميل حاظر البوت أو المحادثة مش موجودة ← نهائي، علشان ما يوقفش الطابور لباقي العملاء
-            permanent=any(x in err for x in (' 403 ',' 400 ','blocked','chat not found','deactivated'))
-            with Session.begin() as write:
-                row=write.get(Delivery,did);row.error=err
-                if permanent:row.status='failed'
-            if not permanent and ' 429 ' in err:
-                break                       # تيليجرام طالب نستنى
-            continue
+            n=deliver()
+        except Exception:
+            LOG.exception('deliver failed');n=0
+        time.sleep(0.3 if n else 1.0)
+
 
 def main():
     if not os.getenv('CUSTOMER_BOT_TOKEN'):raise RuntimeError('Set CUSTOMER_BOT_TOKEN')
@@ -1669,6 +1732,8 @@ def main():
         except Exception:LOG.warning('admin commands for %s failed',a)
     try:backfill_trials()
     except Exception:LOG.exception('backfill trials failed')
+    import threading
+    threading.Thread(target=_deliver_loop,daemon=True,name='deliver').start()
     offset=None
     last_check=0
     short_until=0        # لما تيليجرام يرجّع 502 في الانتظار الطويل، نسأل كل ثانية بدل ما نستنى
@@ -1680,7 +1745,6 @@ def main():
                 try:check_expiries()
                 except Exception:LOG.exception('expiry check failed')
             deliver_historical()
-            deliver()
             short=time.time()<short_until
             updates=call('getUpdates',{'offset':offset,'timeout':0 if short else 10,
                                        'allowed_updates':['message','callback_query']},timeout=8 if short else 20)
