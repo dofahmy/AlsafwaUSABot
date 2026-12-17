@@ -2,7 +2,7 @@
 import os, re, time, json, logging
 from datetime import datetime, timezone
 from sqlalchemy import select
-from common import (Session, CustomerInfo, BLOCK_MARKS, mark_blocked, unmark_blocked, blocked_ids, Customer, Request, Event, Delivery, HistoricalDelivery, PremarketPost, queue_recent_closed,
+from common import (grant_period, Session, CustomerInfo, BLOCK_MARKS, mark_blocked, unmark_blocked, blocked_ids, Customer, Request, Event, Delivery, HistoricalDelivery, PremarketPost, queue_recent_closed,
                     grant, active, utcnow, Credit, credit, eligible, start_trial, add_credits, has_purchased, TRIAL_WINS, PACKAGE_SIZE,
                     TrialPhone, CreditLedger, ExpertRequest, MonthlySub, monthly_until, grant_month, stop_month)
 from telegram_api import call,send,send_photo,send_document,send_markup
@@ -1285,6 +1285,7 @@ ADMIN_HELP=('📖 أوامر الإدارة (كلها موجودة كأزرار 
             '/who ID — بيانات عميل\n'
             '/r ID الرسالة — رسالة لعميل\n'
             '/month ID [شهور] — تفعيل/تجديد الاشتراك الشهري\n'
+            '/period ID من لحد — اشتراك لفترة محددة (التواريخ YYYY-MM-DD)\n'
             '/add ID عدد — إضافة توصيات للرصيد\n'
             '/set ID عدد — تحديد الرصيد (0 = إيقاف كل الاشتراك)\n'
             '/sub رقم_الطلب عدد — تفعيل طلب اشتراك بعدد توصيات\n'
@@ -1462,6 +1463,38 @@ def process(update):
             try:send(tid,f'✅ تم تفعيل اشتراكك الشهري في الصفوة حتى {_fmt_date(until)}.\nستصلك التوصيات الجديدة هنا فور صدورها 👑',MAIN_MENU)
             except Exception:pass
             send(uid,f'✅ الاشتراك الشهري للعميل {tid} ساري حتى {_fmt_date(until)}.');return
+        # الإدارة: /period <ID> [من] <لحد> ← اشتراك لفترة محددة بالتاريخ (بتوقيت نيويورك)
+        if uid in ADMINS and cmd=='/period':
+            p=text.split()
+            usage=('الصيغة: /period <ID العميل> <من> <لحد>\n'
+                   'مثال: /period 123456789 2026-12-20 2027-01-20\n'
+                   'أو من النهارده: /period 123456789 2027-01-20')
+            try:
+                tid=int(p[1])
+                d1=datetime.strptime(p[2],'%Y-%m-%d') if len(p)==4 else None
+                d2=datetime.strptime(p[-1],'%Y-%m-%d')
+                if len(p) not in (3,4):raise ValueError
+            except Exception:
+                send(uid,usage);return
+            start=d1.replace(tzinfo=NY).astimezone(timezone.utc) if d1 else utcnow()
+            until=(d2.replace(tzinfo=NY)+timedelta(days=1)-timedelta(minutes=1)).astimezone(timezone.utc)
+            if until<=start or until<=utcnow():
+                send(uid,'تاريخ النهاية لازم يكون بعد تاريخ البداية وبعد النهارده.\n'+usage);return
+            with Session.begin() as db:
+                c=db.get(Customer,tid)
+                if not c:send(uid,'هذا العميل غير موجود في البوت.');return
+                grant_period(db,tid,start,until,f'admin_period:{utcnow().isoformat()}')
+            future=start>utcnow()
+            if not future:set_expired_commands(tid,False)
+            try:
+                if future:
+                    send(tid,f'✅ تم تسجيل اشتراكك في الصفوة من {_fmt_date(start)} حتى {_fmt_date(until)}.\n'
+                             f'ستصلك التوصيات الجديدة هنا بداية من {_fmt_date(start)} 👑',MAIN_MENU)
+                else:
+                    send(tid,f'✅ تم تفعيل اشتراكك الشهري في الصفوة حتى {_fmt_date(until)}.\nستصلك التوصيات الجديدة هنا فور صدورها 👑',MAIN_MENU)
+            except Exception:pass
+            send(uid,f'✅ اشتراك العميل {tid} من {_fmt_date(start)} حتى {_fmt_date(until)}'
+                     +(' (هيبدأ في معاده).' if future else '.'));return
         # الإدارة: /add <ID> <عدد> ← إضافة توصيات للرصيد ، /set <ID> <عدد> ← تحديد الرصيد (0 = إيقاف)
         if uid in ADMINS and (text.startswith('/add') or text.startswith('/set')):
             p=text.split()

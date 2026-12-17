@@ -173,7 +173,8 @@ def _aware(d):
 def monthly_until(db, tid):
     """نهاية الاشتراك الشهري لو لسه ساري، وإلا None."""
     m=db.get(MonthlySub,tid)
-    if m and _aware(m.until)>utcnow():return _aware(m.until)
+    now=utcnow()
+    if m and _aware(m.until)>now and not (m.started_at and _aware(m.started_at)>now):return _aware(m.until)
     return None
 
 
@@ -204,6 +205,24 @@ def grant_month(db, tid, ref, months=1, kind='month'):
     if c.mode!='paid':c.mode='paid'
     c.updated_at=now
     if cust and cust.status!='expired':cust.status='active'
+    db.flush()
+    return until
+
+
+def grant_period(db, tid, start, until, ref):
+    """اشتراك لفترة محددة (من يوم لـ يوم) — بيستبدل أي اشتراك شهري قبله. البداية ممكن تكون في المستقبل."""
+    cust=db.get(Customer,tid)
+    _ledger(db,tid,ref,'period_admin',0)
+    now=utcnow()
+    m=db.get(MonthlySub,tid)
+    if m:
+        m.started_at=start;m.until=until;m.updated_at=now
+    else:
+        db.add(MonthlySub(telegram_id=tid,started_at=start,until=until,updated_at=now))
+    c=credit(db,tid)
+    if c.mode!='paid':c.mode='paid'
+    c.updated_at=now
+    if cust:cust.status='active'
     db.flush()
     return until
 
