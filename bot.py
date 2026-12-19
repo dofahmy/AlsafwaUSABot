@@ -243,6 +243,7 @@ KIND_AR={
     'eod':'🔔 تم إغلاقها نهاية اليوم دون هدف أو وقف',
     'activated':'🟢 تم تفعيلها — لم تصل إلى هدف أو وقف بعد',
     'cancelled':'🚫 ملغية لعدم تفعيل سعر الشراء',
+    'halted':'⏸️ تداول السهم متوقف — الصفقة لا تزال مفتوحة',
 }
 
 
@@ -532,6 +533,7 @@ def mine(tid):
             elif k=='stop':lines.append(f'❌ {name} — وقف خسارة{p}');l+=1
             elif k=='eod':lines.append(f'🔔 {name} — تم إغلاقها نهاية اليوم دون هدف أو وقف{p}')
             elif k=='cancelled':lines.append(f'🚫 {name} — ملغية لعدم تفعيل سعر الشراء');continue
+            elif k=='halted':lines.append(f'⏸️ {name} — تداول السهم متوقف{p}');continue
             else:lines.append(f'⏳ {name} — لم تصل إلى هدف أو وقف بعد');continue
             if pct is not None:rets.append(pct)
         try:dd=datetime.strptime(d,'%Y-%m-%d').strftime('%d/%m')
@@ -558,6 +560,12 @@ def _status(db,sid):
     if not opened:return None,None,None
     last=next((e for e in reversed(evs) if e.kind in KIND_AR),opened)
     pct=(_pct(last.payload) or _pct_from_levels(opened.payload,last)) if last.kind in ('target1','target2','target3','target4','breakeven','stop','eod') else None
+    # سهم متوقف عن التداول: الصفقة لسه مفتوحة، وأداءها لحد دلوقتي من آخر رسالة إيقاف
+    halt=next((e for e in reversed(evs) if e.kind=='notice' and '⏸️' in (e.payload or '')),None)
+    if halt and halt.id>last.id and last.kind in ('open','activated','target1'):
+        from types import SimpleNamespace
+        last=SimpleNamespace(kind='halted',payload=halt.payload,id=halt.id)
+        pct=_pct(halt.payload)
     return opened,last,pct
 
 
@@ -594,7 +602,9 @@ def mine_today(tid):
             g=lambda pat:(re.search(pat+r':\s*([0-9.]+)',o or '') or [None,None])[1]
             e,t1,t2,sl=g(r'سعر (?:الدخول|الشراء)'),g('الهدف الأول'),g('الهدف الثاني'),g('وقف الخسارة')
             f=lambda x:x or '—'
-            if k=='target1':
+            if k=='halted':
+                line=f'🔷 {name} — ⏸️ تداول السهم متوقف'+(f' ({pct:+.2f}%)' if pct is not None else '')
+            elif k=='target1':
                 line=f'🔷 {name} — 🎯 حقق الهدف الأول ({pct:+.2f}%)\n     الباقي: هدف {f(t2)} | الوقف {f(sl)}' if pct is not None else \
                      f'🔷 {name} — 🎯 حقق الهدف الأول\n     الباقي: هدف {f(t2)} | الوقف {f(sl)}'
             else:
@@ -1286,6 +1296,8 @@ ADMIN_HELP=('📖 أوامر الإدارة (كلها موجودة كأزرار 
             '/r ID الرسالة — رسالة لعميل\n'
             '/month ID [شهور] — تفعيل/تجديد الاشتراك الشهري\n'
             '/period ID من لحد — اشتراك لفترة محددة (التواريخ YYYY-MM-DD)\n'
+            '/fix السهم السعر [YYYY-MM-DD] — تصحيح سعر إغلاق توصية اتقفلت على سعر غلط\n'
+            '/halted السهم آخر_سعر [YYYY-MM-DD] — توصية اتقفلت غلط وسهمها متوقف: ترجع مفتوحة لحد ما التداول يرجع\n'
             '/add ID عدد — إضافة توصيات للرصيد\n'
             '/set ID عدد — تحديد الرصيد (0 = إيقاف كل الاشتراك)\n'
             '/sub رقم_الطلب عدد — تفعيل طلب اشتراك بعدد توصيات\n'
@@ -1463,6 +1475,79 @@ def process(update):
             try:send(tid,f'✅ تم تفعيل اشتراكك الشهري في الصفوة حتى {_fmt_date(until)}.\nستصلك التوصيات الجديدة هنا فور صدورها 👑',MAIN_MENU)
             except Exception:pass
             send(uid,f'✅ الاشتراك الشهري للعميل {tid} ساري حتى {_fmt_date(until)}.');return
+        # الإدارة: /halted <السهم> <آخر سعر> [اليوم] ← التوصية اتقفلت غلط والسهم متوقف: ترجع مفتوحة،
+        # والعملاء ياخدوا تصحيح بأداءها لحد دلوقتي، والإغلاق بعد عودة التداول بقرار الإدارة
+        if uid in ADMINS and cmd=='/halted':
+            p=text.split()
+            usage=('الصيغة: /halted <السهم> <آخر سعر تداول> [اليوم]\n'
+                   'مثال: /halted CNEY 4.02 2026-12-18\n'
+                   'وبعدها على خدمة safwa-scanner: REOPEN_HALTED=CNEY@2026-12-18')
+            try:
+                sym=p[1].upper();price=float(p[2]);day=p[3] if len(p)>3 else None
+                if day:datetime.strptime(day,'%Y-%m-%d')
+            except Exception:
+                send(uid,usage);return
+            with Session.begin() as db:
+                q=select(Event).where(Event.symbol==sym,Event.kind=='open')
+                if day:q=q.where(Event.signal_id.like(f'{day}:%'))
+                opened=db.scalars(q.order_by(Event.id.desc())).first()
+                if not opened:send(uid,f'مش لاقي توصية لـ {sym}'+(f' يوم {day}' if day else '')+'.');return
+                sid=opened.signal_id
+                try:entry=float(_entry_price(opened.payload))
+                except Exception:send(uid,'مش لاقي سعر الشراء في التوصية.');return
+                pct=(price/entry-1)*100
+                closing=db.scalars(select(Event).where(Event.signal_id==sid,Event.kind.in_(('eod','eod_rest')))).all()
+                for ev in closing:                    # نشيل الإغلاق الغلط، علشان الإغلاق الحقيقي يتسجل لما التداول يرجع
+                    for d in db.scalars(select(Delivery).where(Delivery.event_id==ev.id)).all():db.delete(d)
+                    db.delete(ev)
+                body=(f'{sym}\n📝 تصحيح: الصفقة لا تزال مفتوحة\n'
+                      f'⏸️ تداول السهم متوقف حاليًا — آخر سعر تداول {price:g} ({pct:+.2f}%)\n'
+                      'ستُحسب نتيجة الصفقة بعد عودة التداول')
+                ids=sorted(set(db.scalars(select(Delivery.telegram_id).where(Delivery.event_id==opened.id,Delivery.status=='sent')).all()))
+                note=Event(event_key=f'{sid}:halted:{utcnow().isoformat()}',signal_id=sid,symbol=sym,kind='notice',payload=body)
+                db.add(note);db.flush()
+                for tid in ids:db.add(Delivery(event_id=note.id,telegram_id=tid))
+            send(uid,f'✅ توصية {sym} ({sid}) رجعت مفتوحة، وأداءها لحد دلوقتي {pct:+.2f}%. رسالة التصحيح هتتبعت لـ {len(ids)} عميل.\n'
+                     f'⚠️ علشان الماسح يتابعها ويبلّغك لما التداول يرجع: حطي على خدمة safwa-scanner المتغير '
+                     f'REOPEN_HALTED={sym}@{sid[:10]}');return
+        # الإدارة: /fix <السهم> <السعر> [اليوم] ← تصحيح سعر إغلاق آخر اليوم (مثلًا سهم كان متوقف والإغلاق اتحسب على سعر قديم)
+        if uid in ADMINS and cmd=='/fix':
+            import re as _re
+            p=text.split()
+            usage=('الصيغة: /fix <السهم> <السعر الصح> [اليوم]\n'
+                   'مثال: /fix CNEY 4.02 2026-12-18\n'
+                   'بيعدّل نتيجة إغلاق التوصية في البوت، وبيبعت للعملاء اللي استلموها رسالة تصحيح بلغتهم.')
+            try:
+                sym=p[1].upper();price=float(p[2]);day=p[3] if len(p)>3 else None
+                if day:datetime.strptime(day,'%Y-%m-%d')
+            except Exception:
+                send(uid,usage);return
+            with Session.begin() as db:
+                q=select(Event).where(Event.symbol==sym,Event.kind=='open')
+                if day:q=q.where(Event.signal_id.like(f'{day}:%'))
+                opened=db.scalars(q.order_by(Event.id.desc())).first()
+                if not opened:send(uid,f'مش لاقي توصية لـ {sym}'+(f' يوم {day}' if day else '')+'.');return
+                sid=opened.signal_id
+                closing=db.scalars(select(Event).where(Event.signal_id==sid,Event.kind.in_(('eod','eod_rest')))
+                                   .order_by(Event.id.desc())).first()
+                if not closing:send(uid,f'توصية {sym} ({sid}) ما اتقفلتش آخر اليوم، فمفيش إغلاق أصححه.');return
+                try:entry=float(_entry_price(opened.payload))
+                except Exception:send(uid,'مش لاقي سعر الشراء في التوصية.');return
+                pct=(price/entry-1)*100
+                if closing.kind=='eod':
+                    body=f'{sym}\n📝 تصحيح النتيجة — تم احتساب إغلاق الصفقة على سعر {price:g} ({pct:+.2f}%)\n(بدلًا من الرقم السابق الخاطئ)'
+                else:
+                    m=_re.search(r'\(النتيجة المحتسبة: [^)]*\)',closing.payload or '')
+                    body=(f'{sym}\n📝 تصحيح النتيجة — تم احتساب إغلاق الكمية المتبقية على سعر {price:g} ({pct:+.2f}%)\n'
+                          '(بدلًا من الرقم السابق الخاطئ)'+(f'\n{m.group(0)}' if m else ''))
+                old=closing.payload;closing.payload=body
+                ids=sorted(set(db.scalars(select(Delivery.telegram_id).where(Delivery.event_id==opened.id,Delivery.status=='sent')).all()))
+                note=Event(event_key=f'{sid}:fix:{utcnow().isoformat()}',signal_id=sid,symbol=sym,kind='notice',payload=body)
+                db.add(note);db.flush()
+                for tid in ids:db.add(Delivery(event_id=note.id,telegram_id=tid))
+            LOG.info('fix %s: %r -> %r',sid,old,body)
+            send(uid,f'✅ اتصحح إغلاق {sym} ({sid}) على {price:g} ({pct:+.2f}%)، وهتتبعت رسالة التصحيح لـ {len(ids)} عميل.\n'
+                     'ملحوظة: رسالة القناة وحصاد اليوم اللي اتبعتوا مش بيتعدلوا.');return
         # الإدارة: /period <ID> [من] <لحد> ← اشتراك لفترة محددة بالتاريخ (بتوقيت نيويورك)
         if uid in ADMINS and cmd=='/period':
             p=text.split()
