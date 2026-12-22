@@ -86,9 +86,12 @@ def whop_link(tid,plan=None,fallback=None):
 SHOW_PACKAGE=os.getenv('SHOW_PACKAGE','0')=='1'          # باقة الـ١٠ توصيات مخفية لحد ما تتغير لـ1
 PROMO_CODE=(os.getenv('PROMO_CODE') or '').strip()   # من متغيرات ريلواي؛ مش موجود أو فاضي = من غير سطر البرومو كود
 PROMO_DISCOUNT=(os.getenv('PROMO_DISCOUNT') or '').strip()
-PROMO_PRICE=(os.getenv('PROMO_PRICE') or '').strip()   # السعر بعد الخصم زي ما هو على Whop؛ لو موجود السعر القديم بيتشطب   # قيمة الخصم زي ما هي على Whop (مثلاً 83%)؛ اختياري
+PROMO_PRICE=(os.getenv('PROMO_PRICE') or '').strip()
+TRIAL_END_MSG=os.getenv('TRIAL_END_MSG','1')!='0'      # لما التجربة تخلص: رسالة + عرض الاشتراك بلينك الدفع
+TRIAL_END_TEXT=('🎉 انتهت تجربتك المجانية في بوت الصفوة.\n'
+                'شكرًا لتجربتك معنا! للاستمرار في استلام التوصيات فور صدورها، اشترك الآن:\n\n')   # السعر بعد الخصم زي ما هو على Whop؛ لو موجود السعر القديم بيتشطب   # قيمة الخصم زي ما هي على Whop (مثلاً 83%)؛ اختياري
 
-def send_buy(uid):
+def send_buy(uid,intro=''):
     url=whop_link(uid)
     price=os.getenv('PACKAGE_PRICE','50')
     ents=[]
@@ -115,6 +118,10 @@ def send_buy(uid):
         mbtn={'text':'📅 الاشتراك الشهري','callback_data':'request:monthly'}
     kb=[[mbtn]]
     if SHOW_PACKAGE: kb.append([{'text':f'💳 باقة {PACKAGE_SIZE} توصيات','url':url}])
+    if intro:                                   # رسالة قبل العرض (زي انتهاء التجربة) في نفس الرسالة
+        sh=len(intro.encode('utf-16-le'))//2
+        ents=[dict(e,offset=e['offset']+sh) for e in ents]
+        text=intro+text
     send(uid,text,kb,entities=ents or None)
 EXPERT_BTN={'text':'🧑‍💼 استشر خبيرًا — 1$','callback_data':'expert'}
 EXPERT_URL=os.getenv('EXPERT_URL','https://whop.com/t-fb19/only-1-per-consultation/')
@@ -377,6 +384,17 @@ def _monthly_ended(db,tid):
     return bool(m and m.until is not None)
 
 
+def send_trial_offer(tid):
+    """عرض الاشتراك بعد انتهاء التجربة — مرة واحدة بس لكل عميل (علامة في سجل الرصيد)."""
+    from common import _ledger
+    with Session.begin() as db:
+        if not _ledger(db,tid,'trial_offer','trial_offer',0):return False
+    try:
+        send_buy(tid,TRIAL_END_TEXT);return True
+    except Exception:
+        LOG.warning('trial end offer to %s failed',tid);return False
+
+
 def check_expiries():
     """كل دقيقة: أي تجربة أو اشتراك خلص ← رسالة للعميل، والقوايم تختفي ويفضل زرار خدمة العملاء بس."""
     from common import _ledger
@@ -406,7 +424,9 @@ def check_expiries():
         try:send(tid,'✅ تم تفعيل اشتراكك، وستصلك التوصيات الجديدة فور صدورها.',MAIN_MENU)
         except Exception:pass
     for tid,paid,monthly in ended:
-        if paid:                       # التجربة لما تخلص: مفيش ولا رسالة للعميل
+        if not paid and TRIAL_END_MSG:   # التجربة خلصت: رسالة + عرض الاشتراك بلينك الدفع الخاص بالعميل
+            send_trial_offer(tid)
+        if paid:
             msg=('انتهى اشتراكك الشهري. يسعدنا استمرارك معنا؛ اضغط «اشترك الآن» لتجديد الاشتراك.' if monthly else
                  ('انتهى رصيدك من التوصيات. يسعدنا استمرارك معنا؛ اضغط «اشترك الآن» لإضافة باقة جديدة.' if SHOW_PACKAGE else
                  'انتهى رصيدك من التوصيات. يسعدنا استمرارك معنا؛ اضغط «اشترك الآن» للاشتراك الشهري.'))
@@ -1313,6 +1333,7 @@ ADMIN_HELP=('📖 أوامر الإدارة (كلها موجودة كأزرار 
             '/month ID [شهور] — تفعيل/تجديد الاشتراك الشهري\n'
             '/period ID من لحد — اشتراك لفترة محددة (التواريخ YYYY-MM-DD)\n'
             '/fix السهم السعر [YYYY-MM-DD] — تصحيح سعر إغلاق توصية اتقفلت على سعر غلط\n'
+            '/trialoffer [أيام] — عرض الاشتراك للي تجربتهم خلصت آخر N يوم (افتراضي 2) ولسه ما اشتركوش\n'
             '/halted السهم آخر_سعر [YYYY-MM-DD] — توصية اتقفلت غلط وسهمها متوقف: ترجع مفتوحة لحد ما التداول يرجع\n'
             '/add ID عدد — إضافة توصيات للرصيد\n'
             '/set ID عدد — تحديد الرصيد (0 = إيقاف كل الاشتراك)\n'
@@ -1493,6 +1514,27 @@ def process(update):
             send(uid,f'✅ الاشتراك الشهري للعميل {tid} ساري حتى {_fmt_date(until)}.');return
         # الإدارة: /halted <السهم> <آخر سعر> [اليوم] ← التوصية اتقفلت غلط والسهم متوقف: ترجع مفتوحة،
         # والعملاء ياخدوا تصحيح بأداءها لحد دلوقتي، والإغلاق بعد عودة التداول بقرار الإدارة
+        # الإدارة: /trialoffer [أيام] ← عرض الاشتراك للي تجربتهم خلصت آخر N يوم (افتراضي ٢) ولسه ما اشتركوش
+        if uid in ADMINS and cmd=='/trialoffer':
+            p=text.split()
+            try:days=float(p[1]) if len(p)>1 else 2
+            except ValueError:send(uid,'الصيغة: /trialoffer [عدد الأيام]\nمثال: /trialoffer 2');return
+            since=utcnow()-timedelta(days=days)
+            with Session() as db:
+                tids=[]
+                for c in db.scalars(select(Customer).where(Customer.status=='expired')).all():
+                    tid=c.telegram_id
+                    cr=db.get(Credit,tid)
+                    if not cr or cr.mode!='trial' or cr.trial_wins<TRIAL_WINS or _paid_before(db,tid) or eligible(db,tid):continue
+                    last=db.scalar(select(CreditLedger.created_at).where(CreditLedger.telegram_id==tid,CreditLedger.kind=='trial_win')
+                                   .order_by(CreditLedger.created_at.desc()).limit(1))
+                    if last is None:continue
+                    if last.tzinfo is None:last=last.replace(tzinfo=timezone.utc)
+                    if last>=since:tids.append(tid)
+            sent=[tid for tid in tids if send_trial_offer(tid)]
+            send(uid,f'📨 عرض الاشتراك اتبعت لـ {len(sent)} عميل تجربتهم خلصت آخر {days:g} يوم'
+                 +(f' (و{len(tids)-len(sent)} كان اتبعتلهم قبل كده أو الإرسال فشل)' if len(tids)>len(sent) else '')
+                 +('\n'+', '.join(str(t) for t in sent) if sent else ''));return
         if uid in ADMINS and cmd=='/halted':
             p=text.split()
             usage=('الصيغة: /halted <السهم> <آخر سعر تداول> [اليوم]\n'
