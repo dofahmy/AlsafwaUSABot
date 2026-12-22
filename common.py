@@ -310,7 +310,7 @@ def grant(db, customer, days, kind):
     return customer.access_until
 
 
-CLOSED_KINDS=('target2','target3','target4','trail','eod_rest','breakeven','stop','eod')
+CLOSED_KINDS=('target2','target3','target4','trail','eod_rest','breakeven','stop','eod','exit_entry')
 REPLAY_MARKS=('Replay','replay_','أرشيف إعادة فحص','اختبار تاريخي')
 
 

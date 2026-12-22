@@ -245,6 +245,7 @@ KIND_AR={
     'cancelled':'🚫 ملغية لعدم تفعيل سعر الشراء',
     'halted':'⏸️ تداول السهم متوقف — الصفقة لا تزال مفتوحة',
     'rest_closed':'🎯 حققت الهدف الأول ثم أُغلقت الكمية المتبقية',
+    'exit_entry':'↩️ أُغلقت على سعر الشراء بعد تعديل التوصية',
 }
 
 
@@ -517,7 +518,7 @@ def mine(tid):
             rows.append((sid,last.kind,pct))
     title=f'📊 نتائج توصياتك — {AR_MONTHS[now.month-1]} {now.year}'
     if not rows:return title+'\n\nلا توجد توصيات على حسابك هذا الشهر حتى الآن.'
-    rank={'target4':-2,'target3':-1,'target2':0,'breakeven':1,'rest_closed':1,'target1':1,'eod':2,'stop':3,'cancelled':5}
+    rank={'target4':-2,'target3':-1,'target2':0,'breakeven':1,'rest_closed':1,'target1':1,'eod':2,'exit_entry':2,'stop':3,'cancelled':5}
     w=l=0;rets=[];blocks=[]
     days=sorted({r[0].split(':')[0] for r in rows})
     for d in days:
@@ -533,6 +534,7 @@ def mine(tid):
             elif k in ('target1','breakeven','rest_closed'):lines.append(f'✅ {name} — الهدف الأول{p}');w+=1
             elif k=='stop':lines.append(f'❌ {name} — وقف خسارة{p}');l+=1
             elif k=='eod':lines.append(f'🔔 {name} — تم إغلاقها نهاية اليوم دون هدف أو وقف{p}')
+            elif k=='exit_entry':lines.append(f'↩️ {name} — أُغلقت على سعر الشراء بعد تعديل التوصية (0.0%)');rets.append(0.0);continue
             elif k=='cancelled':lines.append(f'🚫 {name} — ملغية لعدم تفعيل سعر الشراء');continue
             elif k=='halted':lines.append(f'⏸️ {name} — تداول السهم متوقف{p}');continue
             else:lines.append(f'⏳ {name} — لم تصل إلى هدف أو وقف بعد');continue
@@ -561,6 +563,7 @@ def _status(db,sid):
     if not opened:return None,None,None
     last=next((e for e in reversed(evs) if e.kind in KIND_AR),opened)
     pct=(_pct(last.payload) or _pct_from_levels(opened.payload,last)) if last.kind in ('target1','target2','target3','target4','breakeven','stop','eod') else None
+    if last.kind=='exit_entry':pct=0.0
     # بعد الهدف الأول: الكمية المتبقية اتقفلت (آخر اليوم أو بوقف متحرك) ← الصفقة انتهت، ونتيجتها المحتسبة الهدف الأول
     rest=next((e for e in reversed(evs) if e.kind in ('eod_rest','trail')),None)
     if rest and rest.id>last.id and last.kind=='target1':
@@ -576,7 +579,8 @@ def _status(db,sid):
 
 
 SHORT_AR={'target4':'🏆 الهدف الرابع','target3':'🎯🎯🎯 الهدف الثالث','target2':'🎯🎯 الهدف الثاني','breakeven':'🔒 الهدف الأول ثم سعر الشراء','stop':'⛔ وقف الخسارة',
-          'eod':'🔔 أُغلقت نهاية اليوم','cancelled':'🚫 ملغية لعدم التفعيل','rest_closed':'🎯 الهدف الأول ثم أُغلق الباقي'}
+          'eod':'🔔 أُغلقت نهاية اليوم','cancelled':'🚫 ملغية لعدم التفعيل','rest_closed':'🎯 الهدف الأول ثم أُغلق الباقي',
+          'exit_entry':'↩️ أُغلقت على سعر الشراء'}
 
 
 def mine_today(tid):
@@ -615,7 +619,11 @@ def mine_today(tid):
                      f'🔷 {name} — 🎯 حقق الهدف الأول\n     الباقي: هدف {f(t2)} | الوقف {f(sl)}'
             else:
                 wait=' ⏳ بانتظار التفعيل' if (k=='open' and '⏳' in (o or '')) else ''
-                line=f'🔷 {name} — شراء {f(e)} | هدف {f(t1)} / {f(t2)} | وقف {f(sl)}{wait}'
+                plan=db.scalar(select(Event.id).where(Event.signal_id==sid,Event.kind=='exit_plan'))
+                if plan:
+                    line=f'🔷 {name} — شراء {f(e)} | 📝 الخروج عند سعر الشراء | وقف {f(sl)}'
+                else:
+                    line=f'🔷 {name} — شراء {f(e)} | هدف {f(t1)} / {f(t2)} | وقف {f(sl)}{wait}'
             opens.append(line)
     try:d=datetime.strptime(day,'%Y-%m-%d').strftime('%d/%m')
     except Exception:d=day
@@ -642,6 +650,8 @@ def show_signal(tid,sid):
         label=KIND_AR.get(last.kind,last.kind)
         if last.kind=='open' and '⏳' in (opened.payload or ''):
             label='⏳ في انتظار التفعيل — لم ينزل السعر إلى سعر الشراء بعد'
+        if last.kind in ('open','activated') and db.scalar(select(Event.id).where(Event.signal_id==sid,Event.kind=='exit_plan')):
+            label+='\n📝 تعديل: الخروج عند سعر الشراء'
         text=(opened.payload or '')+f'\n\n📌 الحالة الآن: {label}'+(f' ({pct:+.2f}%)' if pct is not None else '')
     send(tid,text[:4000],[[{'text':'⬅️ توصياتي اليوم','callback_data':'today'}]])
     return None
