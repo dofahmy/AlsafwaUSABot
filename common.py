@@ -209,6 +209,29 @@ def grant_month(db, tid, ref, months=1, kind='month'):
     return until
 
 
+def grant_days(db, tid, ref, days=7, kind='week'):
+    """اشتراك بعدد أيام (زي تمديد التجربة أسبوع): زي الشهري بالظبط بس بالأيام. مرة واحدة بس لكل مرجع."""
+    cust=db.get(Customer,tid)
+    if not _ledger(db,tid,ref,kind,0):
+        m=db.get(MonthlySub,tid)
+        return _aware(m.until) if m else None
+    now=utcnow()
+    m=db.get(MonthlySub,tid)
+    base=_aware(m.until) if m and _aware(m.until)>now else now
+    until=base+timedelta(days=days)
+    if m:
+        if _aware(m.until)<=now:m.started_at=now
+        m.until=until;m.updated_at=now
+    else:
+        db.add(MonthlySub(telegram_id=tid,started_at=now,until=until,updated_at=now))
+    c=credit(db,tid)
+    if c.mode!='paid':c.mode='paid'
+    c.updated_at=now
+    if cust and cust.status!='expired':cust.status='active'
+    db.flush()
+    return until
+
+
 def grant_period(db, tid, start, until, ref):
     """اشتراك لفترة محددة (من يوم لـ يوم) — بيستبدل أي اشتراك شهري قبله. البداية ممكن تكون في المستقبل."""
     cust=db.get(Customer,tid)

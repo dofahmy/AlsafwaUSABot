@@ -58,6 +58,9 @@ SUBSCRIBE_BTN=({'text':'💳 اشترك الآن','callback_data':'buy'} if WHOP
 # الاشتراك الشهري: خطة Whop منفصلة (شهرية). لو مش متحددة ← زرار الشهري بيبعت طلب للإدارة تفعّله يدويًا
 WHOP_MONTHLY_CHECKOUT_URL=(os.getenv('WHOP_MONTHLY_CHECKOUT_URL') or '').strip()
 WHOP_MONTHLY_PLAN_ID=(os.getenv('WHOP_MONTHLY_PLAN_ID') or ((re.search(r'plan_[A-Za-z0-9]+',WHOP_MONTHLY_CHECKOUT_URL) or re.search(r'[^/?#]+$',WHOP_MONTHLY_CHECKOUT_URL.split('?')[0].rstrip('/'))).group(0) if WHOP_MONTHLY_CHECKOUT_URL else '')).strip()
+WHOP_WEEK_CHECKOUT_URL=(os.getenv('WHOP_WEEK_CHECKOUT_URL') or '').strip()
+WHOP_WEEK_PLAN_ID=(os.getenv('WHOP_WEEK_PLAN_ID') or ((re.search(r'plan_[A-Za-z0-9]+',WHOP_WEEK_CHECKOUT_URL) or re.search(r'[^/?#]+$',WHOP_WEEK_CHECKOUT_URL.split('?')[0].rstrip('/'))).group(0) if WHOP_WEEK_CHECKOUT_URL else '')).strip()
+WEEK_PRICE=(os.getenv('WEEK_PRICE') or '9').strip()
 MONTHLY_PRICE=os.getenv('MONTHLY_PRICE','').strip()
 
 
@@ -393,6 +396,21 @@ def send_trial_offer(tid):
         send_buy(tid,TRIAL_END_TEXT);return True
     except Exception:
         LOG.warning('trial end offer to %s failed',tid);return False
+
+
+def send_week_offer(tid):
+    """عرض تمديد التجربة أسبوع — مرة واحدة بس لكل عميل."""
+    from common import _ledger
+    with Session.begin() as db:
+        if not _ledger(db,tid,'week_offer','week_offer',0):return False
+    text=(f'🎁 عرض خاص لك: مدّد تجربتك في بوت الصفوة أسبوعًا كاملًا بـ {WEEK_PRICE} دولار فقط.\n'
+          'ستصلك جميع التوصيات الجديدة لمدة 7 أيام من لحظة التفعيل.\n\n'
+          'الدفع آمن عبر Whop.')
+    kb=[[{'text':f'🎁 تمديد أسبوع — {WEEK_PRICE}$','url':whop_link(tid,WHOP_WEEK_PLAN_ID,WHOP_WEEK_CHECKOUT_URL or None)}]]
+    try:
+        send(tid,text,kb);return True
+    except Exception:
+        LOG.warning('week offer to %s failed',tid);return False
 
 
 def check_expiries():
@@ -1333,6 +1351,7 @@ ADMIN_HELP=('📖 أوامر الإدارة (كلها موجودة كأزرار 
             '/month ID [شهور] — تفعيل/تجديد الاشتراك الشهري\n'
             '/period ID من لحد — اشتراك لفترة محددة (التواريخ YYYY-MM-DD)\n'
             '/fix السهم السعر [YYYY-MM-DD] — تصحيح سعر إغلاق توصية اتقفلت على سعر غلط\n'
+            '/weekoffer [أيام] — عرض تمديد التجربة أسبوع للي تجربتهم خلصت ولسه ما اشتركوش (من غير رقم = الكل)\n'
             '/trialoffer [أيام] — عرض الاشتراك للي تجربتهم خلصت آخر N يوم (افتراضي 2) ولسه ما اشتركوش\n'
             '/halted السهم آخر_سعر [YYYY-MM-DD] — توصية اتقفلت غلط وسهمها متوقف: ترجع مفتوحة لحد ما التداول يرجع\n'
             '/add ID عدد — إضافة توصيات للرصيد\n'
@@ -1515,6 +1534,35 @@ def process(update):
         # الإدارة: /halted <السهم> <آخر سعر> [اليوم] ← التوصية اتقفلت غلط والسهم متوقف: ترجع مفتوحة،
         # والعملاء ياخدوا تصحيح بأداءها لحد دلوقتي، والإغلاق بعد عودة التداول بقرار الإدارة
         # الإدارة: /trialoffer [أيام] ← عرض الاشتراك للي تجربتهم خلصت آخر N يوم (افتراضي ٢) ولسه ما اشتركوش
+        # الإدارة: /weekoffer [أيام] ← عرض تمديد أسبوع للي تجربتهم خلصت ولسه ما اشتركوش (من غير رقم = الكل)
+        if uid in ADMINS and cmd=='/weekoffer':
+            if not WHOP_WEEK_PLAN_ID:
+                send(uid,'لازم الأول تحطي WHOP_WEEK_CHECKOUT_URL (لينك خطة الأسبوع على Whop) في إعدادات Bot و API.');return
+            p=text.split()
+            try:days=float(p[1]) if len(p)>1 else None
+            except ValueError:send(uid,'الصيغة: /weekoffer [عدد الأيام]\nمثال: /weekoffer أو /weekoffer 3');return
+            since=utcnow()-timedelta(days=days) if days else None
+            with Session() as db:
+                tids=[]
+                for c in db.scalars(select(Customer).where(Customer.status=='expired')).all():
+                    tid=c.telegram_id
+                    cr=db.get(Credit,tid)
+                    if not cr or cr.mode!='trial' or cr.trial_wins<TRIAL_WINS or _paid_before(db,tid) or eligible(db,tid):continue
+                    if since:
+                        last=db.scalar(select(CreditLedger.created_at).where(CreditLedger.telegram_id==tid,CreditLedger.kind=='trial_win')
+                                       .order_by(CreditLedger.created_at.desc()).limit(1))
+                        if last is None:continue
+                        if last.tzinfo is None:last=last.replace(tzinfo=timezone.utc)
+                        if last<since:continue
+                    tids.append(tid)
+            send(uid,f'⏳ بيبعت عرض الأسبوع لـ {len(tids)} عميل...')
+            sent=[]
+            for tid in tids:
+                if send_week_offer(tid):sent.append(tid)
+                time.sleep(0.05)
+            send(uid,f'📨 عرض تمديد الأسبوع ({WEEK_PRICE}$) اتبعت لـ {len(sent)} عميل'
+                 +(f' (و{len(tids)-len(sent)} كان اتبعتلهم قبل كده أو الإرسال فشل)' if len(tids)>len(sent) else '')
+                 +('\n'+', '.join(str(t) for t in sent) if sent else ''));return
         if uid in ADMINS and cmd=='/trialoffer':
             p=text.split()
             try:days=float(p[1]) if len(p)>1 else 2
