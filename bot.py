@@ -4,7 +4,8 @@ from datetime import datetime, timezone
 from sqlalchemy import select
 from common import (grant_period, Session, CustomerInfo, BLOCK_MARKS, mark_blocked, unmark_blocked, blocked_ids, Customer, Request, Event, Delivery, HistoricalDelivery, PremarketPost, queue_recent_closed,
                     grant, active, utcnow, Credit, credit, eligible, start_trial, add_credits, has_purchased, TRIAL_WINS, PACKAGE_SIZE,
-                    TrialPhone, CreditLedger, ExpertRequest, MonthlySub, monthly_until, grant_month, stop_month)
+                    TrialPhone, CreditLedger, ExpertRequest, MonthlySub, monthly_until, grant_month, stop_month,
+                    TrialHold, TRIAL_MIN_RETURN, release_trial_hold)
 from telegram_api import call,send,send_photo,send_document,send_markup
 from i18n_signals import localize
 import i18n_ui
@@ -239,6 +240,10 @@ def account(tid):
         if cr and cr.balance>0:lines.append(f'💳 رصيدك: {_count(cr.balance,"توصية","توصيات")}')
         if cr and cr.mode=='trial' and cr.trial_wins<TRIAL_WINS and not mu:
             lines.append(f'🎁 التجربة المجانية: {cr.trial_wins} من {TRIAL_WINS} توصيات ناجحة')
+        elif cr and cr.mode=='trial' and not mu and eligible(db,tid):
+            h=db.get(TrialHold,tid)
+            lines.append(f'🎁 التجربة المجانية مستمرة حتى يصل إجمالي العائد إلى {TRIAL_MIN_RETURN:g}%'
+                         +(f' (الآن {h.trial_ret:+.1f}%)' if h and h.trial_ret is not None else ''))
         if not mu or (cr and cr.balance>0):
             lines.append('\nℹ️ التوصية التي تضرب وقف الخسارة نعوّضك عنها بتوصية، والتوصية التي لا تُفعَّل لا تُحتسب.')
         return '\n'.join(lines)
@@ -427,19 +432,44 @@ RES_AR={'target4':'الهدف الرابع','target3':'الهدف الثالث',
 WIN_KINDS=('target4','target3','target2','target1','breakeven','rest_closed')
 
 
-def customer_signals(db,tid):
-    """كل التوصيات اللي وصلت للعميل: [(sid, اليوم, السهم, الوقت, سعر الشراء, kind, pct)] مرتبة بالتاريخ."""
+def customer_signals(db,tid,cache=None):
+    """كل التوصيات اللي وصلت للعميل: [(sid, اليوم, السهم, الوقت, سعر الشراء, kind, pct)] مرتبة بالتاريخ.
+    cache: dict مشترك بين العملا (نفس التوصية بتتحسب مرة واحدة)."""
     from common import is_replay
     ids=set(db.scalars(select(Event.signal_id).join(Delivery,Delivery.event_id==Event.id)
                    .where(Delivery.telegram_id==tid,Event.kind=='open',Delivery.status=='sent')).all())
     out=[]
     for sid in sorted(ids,key=lambda x:(x.split(':')[0],x.split(':')[2:4])):
+        if cache is not None and sid in cache:
+            row=cache[sid]
+            if row:out.append(row)
+            continue
         opened,last,pct=_status(db,sid)
-        if not opened or is_replay(opened.payload):continue
+        if not opened or is_replay(opened.payload):
+            if cache is not None:cache[sid]=None
+            continue
         parts=sid.split(':')
-        m=re.search(r'سعر الشراء:\s*([\d.]+)',opened.payload or '')
-        out.append((sid,parts[0],parts[1],':'.join(parts[2:4]),float(m.group(1)) if m else None,last.kind,pct))
+        m=re.search(r'سعر الشراء[^\d\n]{0,12}([\d]+(?:\.[\d]+)?)',opened.payload or '')
+        row=(sid,parts[0],parts[1],':'.join(parts[2:4]),float(m.group(1)) if m else None,last.kind,pct)
+        if cache is not None:cache[sid]=row
+        out.append(row)
     return out
+
+
+_HOLD_CHECK=[0.0]
+
+
+def release_trial_holds(force=False):
+    """كل ٥ دقايق: اللي في «التجربة الممتدة» (عدّوا الـ٥ نجاحات) ← لو إجمالي العائد وصل TRIAL_MIN_RETURN٪ التجربة تخلص."""
+    if not force and time.time()-_HOLD_CHECK[0]<300:return
+    _HOLD_CHECK[0]=time.time()
+    with Session.begin() as db:
+        cache={}
+        for h in db.scalars(select(TrialHold).where(TrialHold.hold==True)).all():
+            rows=customer_signals(db,h.telegram_id,cache)
+            _,_,rets=_sig_totals(rows)
+            h.trial_ret=round(sum(rets),2);h.updated_at=utcnow()
+            if h.trial_ret>=TRIAL_MIN_RETURN:h.hold=False
 
 
 def _sig_totals(rows):
@@ -499,8 +529,8 @@ def _xlsx(sheets):
 
 def send_signals_report(admin,only=None):
     """تقرير إكسيل: ملخص لكل عميل + كل توصية وصلته ونتيجتها. only=ID لعميل واحد."""
-    summary=[['ID','اليوزر','الاسم','الحالة','تاريخ الدخول','عدد التوصيات','ناجحة','وقف','نهاية اليوم/سعر الشراء','مفتوحة/ملغية',
-              'نسبة النجاح %','إجمالي العائد %','متوسط العائد %','أول توصية','آخر توصية','دفع قبل كده']]
+    summary=[['ID','اليوزر','الاسم','لغة التطبيق','الحالة','تاريخ الدخول','عدد التوصيات','ناجحة','وقف','نهاية اليوم/سعر الشراء','مفتوحة/ملغية',
+              'نسبة النجاح %','إجمالي العائد %','متوسط العائد %','أول توصية','آخر توصية','دفع قبل كده','بداية الاشتراك الحالي','الاشتراك حتى']]
     detail=[['ID','اليوزر','اليوم','السهم','الوقت (نيويورك)','سعر الشراء','النتيجة','العائد %']]
     with Session() as db:
         q=select(Customer).order_by(Customer.created_at)
@@ -518,10 +548,14 @@ def send_signals_report(admin,only=None):
             w,l,rets=_sig_totals(rows)
             other=sum(1 for r in rows if r[5] in ('eod','exit_entry'))
             openc=sum(1 for r in rows if r[5] in ('open','activated','cancelled','halted'))
-            summary.append([tid,user,name,state,c.created_at.astimezone(NY).strftime('%Y-%m-%d') if c.created_at else '',
+            lg=(info.lang or '') if info else ''
+            ms=db.get(MonthlySub,tid)
+            summary.append([tid,user,name,LANG_AR.get(lg.split('-')[0],lg) if lg else '',state,c.created_at.astimezone(NY).strftime('%Y-%m-%d') if c.created_at else '',
                             len(rows),w,l,other,openc,round(w/(w+l)*100) if w+l else '',round(sum(rets),2) if rets else '',
                             round(sum(rets)/len(rets),2) if rets else '',rows[0][1] if rows else '',rows[-1][1] if rows else '',
-                            bool(_paid_before(db,tid))])
+                            bool(_paid_before(db,tid)),
+                            (ms.started_at.astimezone(NY).strftime('%Y-%m-%d') if ms and ms.started_at else ''),
+                            (ms.until.astimezone(NY).strftime('%Y-%m-%d') if ms and ms.until else '')])
             for sid,day,sym,tm,entry,k,pct in rows:
                 detail.append([tid,user,day,sym,tm,entry,RES_AR.get(k,k),round(pct,2) if pct is not None else ''])
     if len(summary)==1:
@@ -571,6 +605,8 @@ def check_expiries():
     for tid,u in remind:
         try:send(tid,f'⏰ اشتراكك الشهري في الصفوة ينتهي في {_fmt_date(u)}.\nللاستمرار دون انقطاع اضغط «اشترك الآن» وجدّد اشتراكك.',subscribe_kb())
         except Exception:LOG.warning('monthly reminder to %s failed',tid)
+    try:release_trial_holds()
+    except Exception:LOG.exception('trial holds')
     with Session.begin() as db:
         ended,back=[],[]
         for c in db.scalars(select(Customer).where(Customer.status.in_(('active','expired')))).all():
@@ -1401,7 +1437,7 @@ def admin_do_stop(admin,tid):
         c=db.get(Customer,tid)
         if not c:return 'العميل غير موجود.'
         cr=credit(db,tid);cr.balance=0
-        if cr.mode=='trial':cr.trial_wins=TRIAL_WINS
+        if cr.mode=='trial':cr.trial_wins=TRIAL_WINS;release_trial_hold(db,tid)
         stop_month(db,tid)
         c.status='expired' if cr.mode!='none' else c.status
     set_expired_commands(tid,True)
@@ -1846,7 +1882,7 @@ def process(update):
                     bal=add_credits(db,tid,n,f'admin:{utcnow().isoformat()}',kind='admin')
                 else:
                     cr.balance=n;cr.mode='paid' if n else cr.mode
-                    if not n and cr.mode=='trial':cr.trial_wins=TRIAL_WINS
+                    if not n and cr.mode=='trial':cr.trial_wins=TRIAL_WINS;release_trial_hold(db,tid)
                     if not n:stop_month(db,tid)                  # إيقاف = الرصيد والاشتراك الشهري
                     db.add(credit(db,tid));bal=n
                 ok=eligible(db,tid)

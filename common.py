@@ -1,6 +1,6 @@
 import os
 from datetime import datetime, timedelta, timezone
-from sqlalchemy import create_engine, Column, Integer, BigInteger, String, DateTime, Text, Boolean, UniqueConstraint, select
+from sqlalchemy import Float, create_engine, Column, Integer, BigInteger, String, DateTime, Text, Boolean, UniqueConstraint, select
 from sqlalchemy.orm import declarative_base, sessionmaker
 
 DATABASE_URL = os.getenv('DATABASE_URL', 'sqlite:///./rajih_customers.db')
@@ -153,8 +153,17 @@ class MonthlySub(Base):
     until=Column(DateTime(timezone=True),nullable=False)
     updated_at=Column(DateTime(timezone=True),default=utcnow)
 
+class TrialHold(Base):
+    """التجربة بتكمّل بعد الـ٥ نجاحات لحد ما إجمالي العائد يوصل TRIAL_MIN_RETURN٪ (قرار ٢٤ ديسمبر)."""
+    __tablename__='trial_holds'
+    telegram_id=Column(BigInteger,primary_key=True)
+    hold=Column(Boolean,default=True,nullable=False)     # True = لسه في التجربة لحد ما العائد يوصل
+    trial_ret=Column(Float)                              # إجمالي عائد التوصيات المقفولة في التجربة
+    updated_at=Column(DateTime(timezone=True),default=utcnow)
+
 Base.metadata.create_all(engine)
 
+TRIAL_MIN_RETURN=float(os.getenv('TRIAL_MIN_RETURN','30'))   # ٠ = التجربة تخلص بالـ٥ نجاحات بس
 TRIAL_WINS=int(os.getenv('TRIAL_WINS','5'))        # التجربة المجانية = عدد التوصيات الناجحة
 PACKAGE_SIZE=int(os.getenv('PACKAGE_SIZE','10'))   # كل باقة = ١٠ توصيات
 
@@ -260,7 +269,18 @@ def eligible(db, tid):
     if monthly_until(db,tid):return True
     c=db.get(Credit,tid)
     if not c:return False
-    return c.balance>0 or (c.mode=='trial' and c.trial_wins<TRIAL_WINS)
+    if c.balance>0 or (c.mode=='trial' and c.trial_wins<TRIAL_WINS):return True
+    if c.mode=='trial' and TRIAL_MIN_RETURN>0:
+        h=db.get(TrialHold,tid)
+        return bool(h and h.hold)
+    return False
+
+
+def release_trial_hold(db, tid):
+    """إنهاء التجربة يدوي (إيقاف من الإدارة) أو لما العائد يوصل: الشرط ما يرجعش تاني للعميل ده."""
+    h=db.get(TrialHold,tid)
+    if h:h.hold=False;h.updated_at=utcnow()
+    else:db.add(TrialHold(telegram_id=tid,hold=False,updated_at=utcnow()))
 
 
 def active(customer):
@@ -319,7 +339,11 @@ def apply_signal_event(db, kind, signal_id, recipients):
         elif kind=='stop':
             if charged and _ledger(db,tid,signal_id,'refund_stop',1):c.balance+=1
         elif kind=='target1':
-            if not charged and c.mode=='trial' and _ledger(db,tid,signal_id,'trial_win',0):c.trial_wins+=1
+            if not charged and c.mode=='trial' and _ledger(db,tid,signal_id,'trial_win',0):
+                c.trial_wins+=1
+                # النجاح الخامس: التجربة بتكمّل لحد ما إجمالي العائد يوصل TRIAL_MIN_RETURN٪ (مرة واحدة بس لكل عميل)
+                if c.trial_wins>=TRIAL_WINS and TRIAL_MIN_RETURN>0 and not db.get(TrialHold,tid):
+                    db.add(TrialHold(telegram_id=tid,hold=True,updated_at=utcnow()));db.flush()
         c.updated_at=utcnow()
     return low
 
