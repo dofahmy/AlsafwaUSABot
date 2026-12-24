@@ -91,8 +91,9 @@ PROMO_CODE=(os.getenv('PROMO_CODE') or '').strip()   # من متغيرات ري�
 PROMO_DISCOUNT=(os.getenv('PROMO_DISCOUNT') or '').strip()
 PROMO_PRICE=(os.getenv('PROMO_PRICE') or '').strip()
 TRIAL_END_MSG=os.getenv('TRIAL_END_MSG','1')!='0'      # لما التجربة تخلص: رسالة + عرض الاشتراك بلينك الدفع
-TRIAL_END_TEXT=('🎉 انتهت تجربتك المجانية في بوت الصفوة.\n'
-                'شكرًا لتجربتك معنا! للاستمرار في استلام التوصيات فور صدورها، اشترك الآن:\n\n')   # السعر بعد الخصم زي ما هو على Whop؛ لو موجود السعر القديم بيتشطب   # قيمة الخصم زي ما هي على Whop (مثلاً 83%)؛ اختياري
+TRIAL_END_HEAD='🎉 انتهت تجربتك المجانية في بوت الصفوة.'
+TRIAL_END_TAIL='شكرًا لتجربتك معنا! للاستمرار في استلام التوصيات فور صدورها، اشترك الآن:\n\n'
+TRIAL_END_TEXT=TRIAL_END_HEAD+'\n'+TRIAL_END_TAIL   # السعر بعد الخصم زي ما هو على Whop؛ لو موجود السعر القديم بيتشطب   # قيمة الخصم زي ما هي على Whop (مثلاً 83%)؛ اختياري
 
 def send_buy(uid,intro=''):
     url=whop_link(uid)
@@ -393,7 +394,12 @@ def send_trial_offer(tid):
     with Session.begin() as db:
         if not _ledger(db,tid,'trial_offer','trial_offer',0):return False
     try:
-        send_buy(tid,TRIAL_END_TEXT);return True
+        intro=TRIAL_END_TEXT
+        try:
+            sm=trial_summary(tid)
+            if sm:intro=TRIAL_END_HEAD+'\n\n'+sm+TRIAL_END_TAIL
+        except Exception:LOG.exception('trial summary %s',tid)
+        send_buy(tid,intro);return True
     except Exception:
         LOG.warning('trial end offer to %s failed',tid);return False
 
@@ -411,6 +417,143 @@ def send_week_offer(tid):
         send(tid,text,kb);return True
     except Exception:
         LOG.warning('week offer to %s failed',tid);return False
+
+
+# ===== تقارير التوصيات لكل عميل =====
+RES_AR={'target4':'الهدف الرابع','target3':'الهدف الثالث','target2':'الهدف الثاني','target1':'الهدف الأول',
+        'breakeven':'الهدف الأول','rest_closed':'الهدف الأول','stop':'وقف خسارة','eod':'أُغلقت نهاية اليوم',
+        'exit_entry':'أُغلقت على سعر الشراء','cancelled':'ملغية لعدم التفعيل','halted':'السهم متوقف',
+        'open':'مفتوحة','activated':'مفتوحة'}
+WIN_KINDS=('target4','target3','target2','target1','breakeven','rest_closed')
+
+
+def customer_signals(db,tid):
+    """كل التوصيات اللي وصلت للعميل: [(sid, اليوم, السهم, الوقت, سعر الشراء, kind, pct)] مرتبة بالتاريخ."""
+    from common import is_replay
+    ids=set(db.scalars(select(Event.signal_id).join(Delivery,Delivery.event_id==Event.id)
+                   .where(Delivery.telegram_id==tid,Event.kind=='open',Delivery.status=='sent')).all())
+    out=[]
+    for sid in sorted(ids,key=lambda x:(x.split(':')[0],x.split(':')[2:4])):
+        opened,last,pct=_status(db,sid)
+        if not opened or is_replay(opened.payload):continue
+        parts=sid.split(':')
+        m=re.search(r'سعر الشراء:\s*([\d.]+)',opened.payload or '')
+        out.append((sid,parts[0],parts[1],':'.join(parts[2:4]),float(m.group(1)) if m else None,last.kind,pct))
+    return out
+
+
+def _sig_totals(rows):
+    w=sum(1 for r in rows if r[5] in WIN_KINDS);l=sum(1 for r in rows if r[5]=='stop')
+    rets=[r[6] for r in rows if r[6] is not None and r[5] not in ('cancelled','halted','open','activated')]
+    rets+=[0.0 for r in rows if r[5]=='exit_entry' and r[6] is None]
+    return w,l,rets
+
+
+def _xlsx(sheets):
+    """ملف إكسيل بسيط من غير مكتبات: sheets=[(الاسم,[صفوف])] — الصف الأول عناوين، والشيت من اليمين للشمال."""
+    import io,zipfile
+    from xml.sax.saxutils import escape
+    def col(i):
+        s_=''
+        while True:
+            i,r=divmod(i,26);s_=chr(65+r)+s_
+            if i==0:return s_
+            i-=1
+    def cell(ref,v,head):
+        st=' s="1"' if head else ''
+        if isinstance(v,bool):v='نعم' if v else ''
+        if isinstance(v,(int,float)) and v==v:return f'<c r="{ref}"{st}><v>{v}</v></c>'
+        if v is None or v=='':return ''
+        return f'<c r="{ref}" t="inlineStr"{st}><is><t xml:space="preserve">{escape(str(v))}</t></is></c>'
+    buf=io.BytesIO()
+    with zipfile.ZipFile(buf,'w',zipfile.ZIP_DEFLATED) as z:
+        z.writestr('[Content_Types].xml','<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
+                   '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/>'
+                   '<Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>'
+                   '<Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/>'
+                   +''.join(f'<Override PartName="/xl/worksheets/sheet{i+1}.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>' for i in range(len(sheets)))+'</Types>')
+        z.writestr('_rels/.rels','<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+                   '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>')
+        z.writestr('xl/workbook.xml','<?xml version="1.0" encoding="UTF-8"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets>'
+                   +''.join(f'<sheet name="{escape(n[:31])}" sheetId="{i+1}" r:id="rId{i+1}"/>' for i,(n,_) in enumerate(sheets))+'</sheets></workbook>')
+        z.writestr('xl/_rels/workbook.xml.rels','<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+                   +''.join(f'<Relationship Id="rId{i+1}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet{i+1}.xml"/>' for i in range(len(sheets)))
+                   +f'<Relationship Id="rId{len(sheets)+1}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/></Relationships>')
+        z.writestr('xl/styles.xml','<?xml version="1.0" encoding="UTF-8"?><styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+                   '<fonts count="2"><font><sz val="11"/><name val="Calibri"/></font><font><b/><sz val="11"/><name val="Calibri"/></font></fonts>'
+                   '<fills count="3"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill><fill><patternFill patternType="solid"><fgColor rgb="FFDDEBF7"/></patternFill></fill></fills>'
+                   '<borders count="1"><border><left/><right/><top/><bottom/><diagonal/></border></borders>'
+                   '<cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs>'
+                   '<cellXfs count="2"><xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/>'
+                   '<xf numFmtId="0" fontId="1" fillId="2" borderId="0" xfId="0" applyFont="1" applyFill="1"/></cellXfs>'
+                   '<cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles></styleSheet>')
+        for i,(_,rows) in enumerate(sheets):
+            ncol=max((len(r) for r in rows),default=1)
+            widths=''.join(f'<col min="{j+1}" max="{j+1}" width="{min(40,max(10,max((len(str(r[j])) for r in rows if j<len(r)),default=8)+2))}" customWidth="1"/>' for j in range(ncol))
+            body=''.join(f'<row r="{ri+1}">'+''.join(cell(f'{col(ci)}{ri+1}',v,ri==0) for ci,v in enumerate(r))+'</row>' for ri,r in enumerate(rows))
+            z.writestr(f'xl/worksheets/sheet{i+1}.xml','<?xml version="1.0" encoding="UTF-8"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+                       '<sheetViews><sheetView rightToLeft="1" workbookViewId="0"><pane ySplit="1" topLeftCell="A2" activePane="bottomLeft" state="frozen"/></sheetView></sheetViews>'
+                       f'<cols>{widths}</cols><sheetData>{body}</sheetData></worksheet>')
+    return buf.getvalue()
+
+
+def send_signals_report(admin,only=None):
+    """تقرير إكسيل: ملخص لكل عميل + كل توصية وصلته ونتيجتها. only=ID لعميل واحد."""
+    summary=[['ID','اليوزر','الاسم','الحالة','تاريخ الدخول','عدد التوصيات','ناجحة','وقف','نهاية اليوم/سعر الشراء','مفتوحة/ملغية',
+              'نسبة النجاح %','إجمالي العائد %','متوسط العائد %','أول توصية','آخر توصية','دفع قبل كده']]
+    detail=[['ID','اليوزر','اليوم','السهم','الوقت (نيويورك)','سعر الشراء','النتيجة','العائد %']]
+    with Session() as db:
+        q=select(Customer).order_by(Customer.created_at)
+        if only:q=q.where(Customer.telegram_id==only)
+        for c in db.scalars(q).all():
+            tid=c.telegram_id
+            rows=customer_signals(db,tid)
+            cr=db.get(Credit,tid);mode=cr.mode if cr else 'none';ok=eligible(db,tid)
+            state=('مشترك' if mode=='paid' and ok else 'في التجربة' if mode=='trial' and ok else
+                   'اشتراكه خلص' if mode=='paid' else 'تجربته خلصت' if mode=='trial' else 'جديد')
+            if not rows and not only:continue
+            info=db.get(CustomerInfo,tid)
+            name=' '.join(x for x in ((info.first_name if info else ''),(info.last_name if info else '')) if x)
+            user=('@'+c.username) if c.username else ''
+            w,l,rets=_sig_totals(rows)
+            other=sum(1 for r in rows if r[5] in ('eod','exit_entry'))
+            openc=sum(1 for r in rows if r[5] in ('open','activated','cancelled','halted'))
+            summary.append([tid,user,name,state,c.created_at.astimezone(NY).strftime('%Y-%m-%d') if c.created_at else '',
+                            len(rows),w,l,other,openc,round(w/(w+l)*100) if w+l else '',round(sum(rets),2) if rets else '',
+                            round(sum(rets)/len(rets),2) if rets else '',rows[0][1] if rows else '',rows[-1][1] if rows else '',
+                            bool(_paid_before(db,tid))])
+            for sid,day,sym,tm,entry,k,pct in rows:
+                detail.append([tid,user,day,sym,tm,entry,RES_AR.get(k,k),round(pct,2) if pct is not None else ''])
+    if len(summary)==1:
+        send(admin,'لا توجد توصيات وصلت لأي عميل بعد.' if not only else 'العميل ده ما وصلتلوش توصيات لسه.');return
+    data=_xlsx([('ملخص العملاء',summary),('التوصيات',detail)])
+    fn=f'safwa_signals_{only}.xlsx' if only else f'safwa_signals_{datetime.now(NY):%Y-%m-%d}.xlsx'
+    try:send_document(admin,data,fn,f'📊 تقرير التوصيات — {len(summary)-1} عميل، {len(detail)-1} توصية')
+    except Exception:LOG.exception('signals report failed');send(admin,'التقرير ما اتبعتش، جرّبي تاني.')
+
+
+def trial_summary(tid):
+    """حصاد التجربة المجانية للعميل: توصياته ونتايجها والعائد (بنفس شكل «نتائج توصياتك»)."""
+    with Session() as db:
+        rows=[r for r in customer_signals(db,tid) if r[5] not in ('cancelled',)]
+    if not rows:return ''
+    w,l,rets=_sig_totals(rows)
+    syms=[r[2] for r in rows];lines=[]
+    for sid,day,sym,tm,entry,k,pct in rows[-30:]:
+        name=f'{sym} {tm}' if syms.count(sym)>1 else sym
+        p=f' ({pct:+.1f}%)' if pct is not None else ''
+        if k=='target4':lines.append(f'✅ {name} — الهدف الرابع{p}')
+        elif k=='target3':lines.append(f'✅ {name} — الهدف الثالث{p}')
+        elif k=='target2':lines.append(f'✅ {name} — الهدف الثاني{p}')
+        elif k in ('target1','breakeven','rest_closed'):lines.append(f'✅ {name} — الهدف الأول{p}')
+        elif k=='stop':lines.append(f'❌ {name} — وقف خسارة{p}')
+        elif k=='eod':lines.append(f'🔔 {name} — تم إغلاقها نهاية اليوم دون هدف أو وقف{p}')
+        elif k=='exit_entry':lines.append(f'↩️ {name} — أُغلقت على سعر الشراء بعد تعديل التوصية (0.0%)')
+        else:lines.append(f'⏳ {name} — لم تصل إلى هدف أو وقف بعد')
+    out='📊 حصاد تجربتك معنا:\n'+'\n'.join(lines)+'\n\n'
+    if w+l:out+=f'نسبة النجاح: {w/(w+l):.0%} ({w} من {w+l})\n'
+    if rets:out+=f'إجمالي العائد: {sum(rets):+.1f}%\n'
+    return out+'\n'
 
 
 def check_expiries():
@@ -1117,6 +1260,7 @@ def admin_menu():
     return [[{'text':'👥 العملاء','callback_data':'adm:groups'},{'text':'🔎 بحث عن عميل','callback_data':'adm:search'}],
             [{'text':'📣 رسالة جماعية','callback_data':'adm:bcast'}],
             [{'text':'📄 ملف العملاء','callback_data':'adm:csv'},{'text':'📬 حالة الرسائل','callback_data':'adm:queue'}],
+            [{'text':'📊 تقرير التوصيات (إكسيل)','callback_data':'adm:sigrep'}],
             [{'text':'❓ كل الأوامر','callback_data':'adm:help'},{'text':'👁️ قائمة العميل','callback_data':'adm:custmenu'}]]
 
 
@@ -1211,7 +1355,7 @@ def admin_card(admin,tid):
     ents=None
     if d['name']:
         ents=[{'type':'text_mention','offset':_utf16(body[:body.find(d['name'])]),'length':_utf16(d['name']),'user':{'id':tid}}]
-    kb=[[{'text':'✉️ إرسال رسالة','callback_data':f'adm:msg:{tid}'}],
+    kb=[[{'text':'✉️ إرسال رسالة','callback_data':f'adm:msg:{tid}'},{'text':'📊 توصياته (إكسيل)','callback_data':f'adm:sigrep:{tid}'}],
         [{'text':'📅 تفعيل/تجديد شهر','callback_data':f'adm:month:{tid}'}],
         [{'text':'➕ 10 توصيات','callback_data':f'adm:addq:{tid}:10'},{'text':'➕ 20 توصية','callback_data':f'adm:addq:{tid}:20'}],
         [{'text':'⛔ إيقاف الاشتراك','callback_data':f'adm:stop:{tid}'},{'text':'🗑️ حذف العميل','callback_data':f'adm:del:{tid}'}]]
@@ -1373,6 +1517,8 @@ def admin_callback(uid,data):
     if a=='custmenu':send(uid,'قائمة العميل كما يراها العملاء:',MAIN_MENU);return None
     if a=='help':return ADMIN_HELP,[[{'text':'🏠 القائمة','callback_data':'adm:menu'}]]
     if a=='csv':send_customers(uid);return None
+    if a=='sigrep':
+        send(uid,'⏳ بيجهّز التقرير...');send_signals_report(uid,int(p[2]) if len(p)>2 and p[2].isdigit() else None);return None
     if a=='queue':
         with Session() as db:
             evs=list(db.scalars(select(Event).order_by(Event.id.desc()).limit(6)).all())
