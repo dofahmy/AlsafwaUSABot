@@ -94,7 +94,10 @@ PROMO_PRICE=(os.getenv('PROMO_PRICE') or '').strip()
 TRIAL_END_MSG=os.getenv('TRIAL_END_MSG','1')!='0'      # لما التجربة تخلص: رسالة + عرض الاشتراك بلينك الدفع
 TRIAL_END_HEAD='🎉 انتهت تجربتك المجانية في بوت الصفوة.'
 TRIAL_END_TAIL='شكرًا لتجربتك معنا! للاستمرار في استلام التوصيات فور صدورها، اشترك الآن:\n\n'
-TRIAL_END_TEXT=TRIAL_END_HEAD+'\n'+TRIAL_END_TAIL   # السعر بعد الخصم زي ما هو على Whop؛ لو موجود السعر القديم بيتشطب   # قيمة الخصم زي ما هي على Whop (مثلاً 83%)؛ اختياري
+TRIAL_END_TEXT=TRIAL_END_HEAD+'\n'+TRIAL_END_TAIL
+TRIAL_REOPEN_TEXT=('🎁 هدية من بوت الصفوة: لاحظنا أن نتائج التوصيات خلال تجربتك المجانية لم تكن بالمستوى الذي نطمح إليه، '
+                   'لذلك أعدنا فتح تجربتك المجانية.\n'
+                   'ستصلك التوصيات الجديدة هنا فور صدورها حتى يصل إجمالي عائد توصياتك إلى {n}%.')   # السعر بعد الخصم زي ما هو على Whop؛ لو موجود السعر القديم بيتشطب   # قيمة الخصم زي ما هي على Whop (مثلاً 83%)؛ اختياري
 
 def send_buy(uid,intro=''):
     url=whop_link(uid)
@@ -397,7 +400,9 @@ def send_trial_offer(tid):
     """عرض الاشتراك بعد انتهاء التجربة — مرة واحدة بس لكل عميل (علامة في سجل الرصيد)."""
     from common import _ledger
     with Session.begin() as db:
-        if not _ledger(db,tid,'trial_offer','trial_offer',0):return False
+        again=db.scalar(select(CreditLedger.id).where(CreditLedger.telegram_id==tid,CreditLedger.kind=='trial_reopen'))
+        ref='trial_offer:2' if again else 'trial_offer'      # بعد التجربة الإضافية: العرض بيتبعت تاني مرة واحدة
+        if not _ledger(db,tid,ref,'trial_offer',0):return False
     try:
         intro=TRIAL_END_TEXT
         try:
@@ -1532,6 +1537,7 @@ ADMIN_HELP=('📖 أوامر الإدارة (كلها موجودة كأزرار 
             '/period ID من لحد — اشتراك لفترة محددة (التواريخ YYYY-MM-DD)\n'
             '/fix السهم السعر [YYYY-MM-DD] — تصحيح سعر إغلاق توصية اتقفلت على سعر غلط\n'
             '/weekoffer [أيام] — عرض تمديد التجربة أسبوع للي تجربتهم خلصت ولسه ما اشتركوش (من غير رقم = الكل)\n'
+            '/trialreopen [حد العائد] [preview] — تجربة إضافية للي تجربتهم خلصت وعائدهم أقل من الحد (preview = معاينة من غير إرسال)\n'
             '/trialoffer [أيام] — عرض الاشتراك للي تجربتهم خلصت آخر N يوم (افتراضي 2) ولسه ما اشتركوش\n'
             '/halted السهم آخر_سعر [YYYY-MM-DD] — توصية اتقفلت غلط وسهمها متوقف: ترجع مفتوحة لحد ما التداول يرجع\n'
             '/add ID عدد — إضافة توصيات للرصيد\n'
@@ -1745,6 +1751,46 @@ def process(update):
             send(uid,f'📨 عرض تمديد الأسبوع ({WEEK_PRICE}$) اتبعت لـ {len(sent)} عميل'
                  +(f' (و{len(tids)-len(sent)} كان اتبعتلهم قبل كده أو الإرسال فشل)' if len(tids)>len(sent) else '')
                  +('\n'+', '.join(str(t) for t in sent) if sent else ''));return
+        # الإدارة: /trialreopen [حد العائد] [preview] ← يفتح تجربة إضافية للي تجربتهم خلصت وإجمالي عائدهم أقل من الحد (افتراضي TRIAL_MIN_RETURN)
+        if uid in ADMINS and cmd=='/trialreopen':
+            p=text.split()[1:]
+            preview=any(x.lower() in ('preview','معاينة') for x in p)
+            nums=[x for x in p if re.fullmatch(r'-?\d+(\.\d+)?',x)]
+            lim=float(nums[0]) if nums else (TRIAL_MIN_RETURN or 30)
+            from common import _ledger
+            picked=[]
+            with Session() as db:
+                cache={}
+                for c in db.scalars(select(Customer).where(Customer.status=='expired')).all():
+                    tid=c.telegram_id;cr=db.get(Credit,tid)
+                    if not cr or cr.mode!='trial' or _paid_before(db,tid) or eligible(db,tid):continue
+                    if db.scalar(select(CreditLedger.id).where(CreditLedger.telegram_id==tid,CreditLedger.kind=='trial_reopen')):continue
+                    _,_,rets=_sig_totals(customer_signals(db,tid,cache))
+                    if not rets:continue
+                    r=sum(rets)
+                    if r<lim:picked.append((tid,r))
+            if preview or not picked:
+                from collections import Counter
+                b=Counter('أقل من -20%' if r<-20 else 'من -20% لـ0' if r<0 else 'من 0 لـ15%' if r<15 else f'من 15% لـ{lim:g}%' for _,r in picked)
+                send(uid,f'👀 معاينة: {len(picked)} عميل تجربتهم خلصت وإجمالي عائدهم أقل من {lim:g}%\n'
+                     +'\n'.join(f'{k}: {v}' for k,v in b.items())
+                     +('\n\nللإرسال: /trialreopen '+f'{lim:g}' if picked and preview else ''));return
+            send(uid,f'⏳ بيفتح تجربة إضافية لـ {len(picked)} عميل...')
+            done=[]
+            for tid,r in picked:
+                with Session.begin() as db:
+                    if not _ledger(db,tid,'trial_reopen','trial_reopen',0):continue
+                    h=db.get(TrialHold,tid)
+                    if h:h.hold=True;h.trial_ret=round(r,2);h.updated_at=utcnow()
+                    else:db.add(TrialHold(telegram_id=tid,hold=True,trial_ret=round(r,2),updated_at=utcnow()))
+                    c=db.get(Customer,tid)
+                    if c:c.status='active'
+                try:set_expired_commands(tid,False)
+                except Exception:pass
+                try:send(tid,TRIAL_REOPEN_TEXT.format(n=f'{TRIAL_MIN_RETURN or lim:g}'),MAIN_MENU);done.append(tid)
+                except Exception:LOG.warning('trial reopen msg to %s failed',tid)
+                time.sleep(0.05)
+            send(uid,f'🎁 اتفتحت تجربة إضافية لـ {len(picked)} عميل، والرسالة وصلت لـ {len(done)}.');return
         if uid in ADMINS and cmd=='/trialoffer':
             p=text.split()
             try:days=float(p[1]) if len(p)>1 else 2
