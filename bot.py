@@ -5,7 +5,7 @@ from sqlalchemy import select
 from common import (grant_period, Session, CustomerInfo, BLOCK_MARKS, mark_blocked, unmark_blocked, blocked_ids, Customer, Request, Event, Delivery, HistoricalDelivery, PremarketPost, queue_recent_closed,
                     grant, active, utcnow, Credit, credit, eligible, start_trial, add_credits, has_purchased, TRIAL_WINS, PACKAGE_SIZE,
                     TrialPhone, CreditLedger, ExpertRequest, MonthlySub, monthly_until, grant_month, stop_month,
-                    TrialHold, TRIAL_MIN_RETURN, release_trial_hold, AdSource)
+                    TrialHold, TRIAL_MIN_RETURN, release_trial_hold)
 from telegram_api import call,send,send_photo,send_document,send_markup
 from i18n_signals import localize
 import i18n_ui
@@ -219,66 +219,6 @@ def info(tid):
         d['whatsapp']=db.scalar(select(ExpertRequest.whatsapp).where(ExpertRequest.telegram_id==tid,
                                 ExpertRequest.whatsapp.is_not(None)).order_by(ExpertRequest.id.desc()).limit(1))
     return d
-
-
-def start_code(text):
-    """الرمز اللي بعد /start في رابط الإعلان، أو نص فاضي."""
-    p=(text or '').strip().split()
-    if len(p)!=2 or p[0].split('@')[0].lower()!='/start':return ''
-    return p[1] if re.fullmatch(r'[A-Za-z0-9_-]{1,64}',p[1]) else ''
-
-
-def save_source(tid,text):
-    """بنسجّل أول إعلان جاب العميل. لازم تتنادى قبل ensure_user علشان نعرف هو جديد ولا لأ."""
-    code=start_code(text)
-    if not code or tid in ADMINS:return
-    try:
-        with Session.begin() as db:
-            if not db.get(AdSource,tid):
-                db.add(AdSource(telegram_id=tid,code=code,is_new=db.get(Customer,tid) is None))
-    except Exception:LOG.exception('save_source %s',tid)       # التسجيل ما يعطلش دخول العميل أبدًا
-
-
-def ads_report():
-    """لكل إعلان: مين دخل، ومين حظر البوت، ومين خلّص التجربة، ومين اشترك."""
-    cairo=ZoneInfo('Africa/Cairo')
-    aware=lambda d:d.replace(tzinfo=timezone.utc) if d and d.tzinfo is None else d
-    now=datetime.now(timezone.utc)
-    today=now.astimezone(cairo).date()
-    with Session() as db:
-        blocked=blocked_ids(db)
-        src=db.scalars(select(AdSource)).all()
-        rows,old={},{}
-        for a in src:
-            if not a.is_new:old[a.code]=old.get(a.code,0)+1;continue
-            r=rows.setdefault(a.code,{'n':0,'today':0,'n48':0,'b48':0,'b':0,'ended':0,'paid':0})
-            r['n']+=1
-            at=aware(a.created_at)
-            if at.astimezone(cairo).date()==today:r['today']+=1
-            gone=a.telegram_id in blocked
-            r['b']+=gone
-            if now-at>=timedelta(days=2):r['n48']+=1;r['b48']+=gone
-            cu=db.get(Customer,a.telegram_id)
-            paid=_paid_before(db,a.telegram_id) or db.scalar(select(CreditLedger.id).where(   # الأسبوع مش محسوب في _paid_before
-                CreditLedger.telegram_id==a.telegram_id,CreditLedger.kind=='week').limit(1))
-            r['paid']+=bool(paid)
-            if cu and cu.trial_used and not paid and not eligible(db,a.telegram_id):r['ended']+=1
-        first=min((aware(a.created_at) for a in src),default=None)
-        known={a.telegram_id for a in src}
-        nocode=0
-        if first:
-            nocode=sum(1 for t,d in db.execute(select(Customer.telegram_id,Customer.created_at)).all()
-                       if t not in known and t not in ADMINS and d and aware(d)>=first)
-    if not src:return '📈 نتائج الإعلانات\n\nلسه مفيش حد دخل من رابط فيه رمز.'
-    out=['📈 نتائج الإعلانات (عملاء جدد)']
-    for code,r in sorted(rows.items(),key=lambda x:-x[1]['n']):
-        keep=f"{round(100*(r['n48']-r['b48'])/r['n48'])}% من {r['n48']}" if r['n48'] else 'لسه بدري'
-        out.append(f"\n{code}\n• دخلوا: {r['n']} (النهارده {r['today']})\n• حظروا البوت: {r['b']}\n"
-                   f"• مكمّلين بعد يومين: {keep}\n• خلّصوا التجربة من غير اشتراك: {r['ended']}\n• اشتركوا (دفع أو تفعيل منك): {r['paid']}")
-    out.append(f'\nجدد من غير رمز (البحث والروابط القديمة): {nocode}')
-    if old:out.append('عملاء قدام داسوا على إعلان: '+str(sum(old.values())))
-    out.append('الحظر بيتعرف لما البوت يحاول يبعت للعميل، فالرقم ممكن يتأخر.')
-    return '\n'.join(out)[:4000]
 
 
 def ensure_user(tid,username=''):
@@ -744,7 +684,7 @@ def reset_customer(tid):
         for model,col in ((Credit,Credit.telegram_id),(CreditLedger,CreditLedger.telegram_id),
                           (TrialPhone,TrialPhone.telegram_id),(Request,Request.telegram_id),
                           (Delivery,Delivery.telegram_id),(HistoricalDelivery,HistoricalDelivery.telegram_id),
-                          (CustomerInfo,CustomerInfo.telegram_id),(MonthlySub,MonthlySub.telegram_id),(AdSource,AdSource.telegram_id),(Customer,Customer.telegram_id)):
+                          (CustomerInfo,CustomerInfo.telegram_id),(MonthlySub,MonthlySub.telegram_id),(Customer,Customer.telegram_id)):
             db.execute(delete(model).where(col==tid))
     _PROFILE_SEEN.pop(tid,None)
     set_expired_commands(tid,False)
@@ -1354,14 +1294,14 @@ PAGE=10
 GROUPS={'all':'كل العملاء','paid':'المشتركون الحاليون','trial':'في التجربة المجانية','expired':'المنتهي اشتراكهم',
         'new':'لم يبدأوا بعد'}
 ADMIN_COMMANDS=[{'command':'admin','description':'لوحة الإدارة'},{'command':'customers','description':'ملف العملاء'},
-                {'command':'queue','description':'حالة رسائل آخر التوصيات'},{'command':'ads','description':'نتائج الإعلانات'},{'command':'start','description':'البداية'}]
+                {'command':'queue','description':'حالة رسائل آخر التوصيات'},{'command':'start','description':'البداية'}]
 
 
 def admin_menu():
     return [[{'text':'👥 العملاء','callback_data':'adm:groups'},{'text':'🔎 بحث عن عميل','callback_data':'adm:search'}],
             [{'text':'📣 رسالة جماعية','callback_data':'adm:bcast'}],
             [{'text':'📄 ملف العملاء','callback_data':'adm:csv'},{'text':'📬 حالة الرسائل','callback_data':'adm:queue'}],
-            [{'text':'📊 تقرير التوصيات (إكسيل)','callback_data':'adm:sigrep'},{'text':'📈 نتائج الإعلانات','callback_data':'adm:ads'}],
+            [{'text':'📊 تقرير التوصيات (إكسيل)','callback_data':'adm:sigrep'}],
             [{'text':'❓ كل الأوامر','callback_data':'adm:help'},{'text':'👁️ قائمة العميل','callback_data':'adm:custmenu'}]]
 
 
@@ -1441,7 +1381,6 @@ def admin_card(admin,tid):
         cr=db.get(Credit,tid)
         mu=monthly_until(db,tid)
         blocked=tid in blocked_ids(db)
-        src=db.get(AdSource,tid)
         joined=c.created_at.astimezone(NY).strftime('%Y-%m-%d') if c.created_at else '—'
     lines=[f'👤 {d["name"] or "بدون اسم"}',
            f'الـ ID: {tid}',
@@ -1452,14 +1391,13 @@ def admin_card(admin,tid):
            f'التجربة: {cr.trial_wins}/{TRIAL_WINS}' if cr and cr.mode=='trial' else 'التجربة: —',
            f'الرقم: {"+"+d["phone"] if d["phone"] else "—"}',
            f'لغة التطبيق: {LANG_AR.get((d["lang"] or "").split("-")[0],d["lang"] or "—")}',
-           f'تاريخ الدخول: {joined}',
-           f'جه من إعلان: {src.code if src else "—"}']
+           f'تاريخ الدخول: {joined}']
     body='\n'.join(lines)
     ents=None
     if d['name']:
         ents=[{'type':'text_mention','offset':_utf16(body[:body.find(d['name'])]),'length':_utf16(d['name']),'user':{'id':tid}}]
     kb=[[{'text':'✉️ إرسال رسالة','callback_data':f'adm:msg:{tid}'},{'text':'📊 توصياته (إكسيل)','callback_data':f'adm:sigrep:{tid}'}],
-        [{'text':'📅 تفعيل/تجديد شهر','callback_data':f'adm:month:{tid}'}],
+        [{'text':'📅 تفعيل/تجديد شهر','callback_data':f'adm:month:{tid}'},{'text':'🗓️ تمديد أسبوع','callback_data':f'adm:week:{tid}'}],
         [{'text':'➕ 10 توصيات','callback_data':f'adm:addq:{tid}:10'},{'text':'➕ 20 توصية','callback_data':f'adm:addq:{tid}:20'}],
         [{'text':'⛔ إيقاف الاشتراك','callback_data':f'adm:stop:{tid}'},{'text':'🗑️ حذف العميل','callback_data':f'adm:del:{tid}'}]]
     wa=d.get('whatsapp') or d['phone']
@@ -1485,6 +1423,19 @@ def admin_do_month(admin,tid,n=1):
     try:send(tid,f'✅ تم تفعيل اشتراكك الشهري في الصفوة حتى {_fmt_date(until)}.\nستصلك التوصيات الجديدة هنا فور صدورها 👑',MAIN_MENU)
     except Exception:pass
     return f'✅ الاشتراك الشهري للعميل {tid} ساري حتى {_fmt_date(until)}.'
+
+
+def admin_do_week(admin,tid):
+    from common import grant_days
+    with Session.begin() as db:
+        c=db.get(Customer,tid)
+        if not c:return 'العميل غير موجود.'
+        until=grant_days(db,tid,f'admin_week:{utcnow().isoformat()}',7,kind='week_admin')
+        c.status='active'
+    set_expired_commands(tid,False)
+    try:send(tid,f'✅ تم تمديد اشتراكك في الصفوة أسبوعًا حتى {_fmt_date(until)}.\nستصلك التوصيات الجديدة هنا فور صدورها 👑',MAIN_MENU)
+    except Exception:pass
+    return f'✅ اشتراك العميل {tid} اتمد أسبوع، وساري حتى {_fmt_date(until)}.'
 
 
 def admin_do_add(admin,tid,n):
@@ -1593,7 +1544,6 @@ ADMIN_HELP=('📖 أوامر الإدارة (كلها موجودة كأزرار 
             '/admin — لوحة الإدارة\n'
             '/customers — ملف العملاء\n'
             '/queue — حالة رسائل آخر التوصيات\n'
-            '/ads — نتائج الإعلانات: كل رابط جاب مين\n'
             '/who ID — بيانات عميل\n'
             '/r ID الرسالة — رسالة لعميل\n'
             '/month ID [شهور] — تفعيل/تجديد الاشتراك الشهري\n'
@@ -1622,7 +1572,6 @@ def admin_callback(uid,data):
     if a=='custmenu':send(uid,'قائمة العميل كما يراها العملاء:',MAIN_MENU);return None
     if a=='help':return ADMIN_HELP,[[{'text':'🏠 القائمة','callback_data':'adm:menu'}]]
     if a=='csv':send_customers(uid);return None
-    if a=='ads':return ads_report(),[[{'text':'🔄 تحديث','callback_data':'adm:ads'},{'text':'🏠 القائمة','callback_data':'adm:menu'}]]
     if a=='sigrep':
         send(uid,'⏳ بيجهّز التقرير...');send_signals_report(uid,int(p[2]) if len(p)>2 and p[2].isdigit() else None);return None
     if a=='queue':
@@ -1657,6 +1606,10 @@ def admin_callback(uid,data):
         tid=int(p[2]);w,_=_who(tid)
         return _confirm(f'📅 تفعيل/تجديد الاشتراك الشهري لـ {w}؟\n(لو ساري هيتمد شهر من نهايته)',f'adm:monthok:{tid}',f'adm:c:{tid}')
     if a=='monthok':return admin_do_month(uid,int(p[2])),[[{'text':'👤 بطاقة العميل','callback_data':f'adm:c:{p[2]}'},{'text':'🏠 القائمة','callback_data':'adm:menu'}]]
+    if a=='week':
+        tid=int(p[2]);w,_=_who(tid)
+        return _confirm(f'🗓️ تمديد اشتراك {w} أسبوع؟\n(لو ساري هيتمد أسبوع من نهايته)',f'adm:weekok:{tid}',f'adm:c:{tid}')
+    if a=='weekok':return admin_do_week(uid,int(p[2])),[[{'text':'👤 بطاقة العميل','callback_data':f'adm:c:{p[2]}'},{'text':'🏠 القائمة','callback_data':'adm:menu'}]]
     if a=='addq':
         tid,n=int(p[2]),int(p[3]);w,_=_who(tid)
         return _confirm(f'➕ إضافة {_days(n)} لرصيد {w}؟',f'adm:addok:{tid}:{n}',f'adm:c:{tid}')
@@ -1679,12 +1632,10 @@ def process(update):
     who_id=(cb or {}).get('from',{}).get('id') or ((msg or {}).get('from') or {}).get('id')
     save_profile((cb or {}).get('from') or ((msg or {}).get('from') if msg and msg.get('chat',{}).get('type')=='private' else None))
     if who_id and (cb or (msg and msg['chat']['type']=='private')):
-        if msg:save_source(who_id,msg.get('text'))          # قبل ensure_user: نعرف جديد ولا قديم
         ensure_user(who_id,((cb or msg).get('from') or {}).get('username',''))
         if start_trial_now(who_id):                         # أول دخول: التجربة بتتفعّل لوحدها
             welcome_new(who_id)
-            first=((msg or {}).get('text') or '').split()[:1] or ['']      # الرابط ممكن يكون فيه رمز: /start sawide1
-            if msg and first[0].split('@')[0].lower() in ('/start',''):
+            if msg and ((msg.get('text') or '').strip().split('@')[0].lower() in ('/start','')):
                 return
         state=expired_state(who_id)
         if state:
@@ -1751,8 +1702,6 @@ def process(update):
         cmd=text.split()[0].split('@')[0].lower() if text.startswith('/') else ''
         if uid in ADMINS and cmd in ('/admin','/start','/menu'):
             show_admin_menu(uid);return
-        if uid in ADMINS and cmd=='/ads':
-            send(uid,ads_report(),[[{'text':'🏠 القائمة','callback_data':'adm:menu'}]]);return
         # أوامر القائمة
         if cmd=='/subscribe' and WHOP_API_KEY:
             send_buy(uid);return

@@ -161,14 +161,6 @@ class TrialHold(Base):
     trial_ret=Column(Float)                              # إجمالي عائد التوصيات المقفولة في التجربة
     updated_at=Column(DateTime(timezone=True),default=utcnow)
 
-class AdSource(Base):
-    """العميل جه من أنهي إعلان: الرمز اللي في رابط t.me/البوت?start=الرمز."""
-    __tablename__='ad_sources'
-    telegram_id=Column(BigInteger,primary_key=True)
-    code=Column(String(64),nullable=False,index=True)     # أول رمز دخل بيه (ما بيتغيرش)
-    is_new=Column(Boolean,default=True,nullable=False)    # False = كان عميل قبل ما يدوس الإعلان
-    created_at=Column(DateTime(timezone=True),default=utcnow)
-
 Base.metadata.create_all(engine)
 
 TRIAL_MIN_RETURN=float(os.getenv('TRIAL_MIN_RETURN','30'))   # ٠ = التجربة تخلص بالـ٥ نجاحات بس
