@@ -603,6 +603,39 @@ def _avg(x):
     x=list(x);return sum(x)/len(x) if x else 0.0
 
 
+CAIRO=ZoneInfo('Africa/Cairo')
+from sqlalchemy import func
+def new_trials_text(day=None):
+    """عدد التجارب الجديدة اللي اتفعّلت في يوم (بتوقيت القاهرة)، مع مقارنة بامبارح وتوزيع بالساعة."""
+    from datetime import date as _date
+    d=_date.fromisoformat(day) if day else datetime.now(CAIRO).date()
+    def rng(x):
+        a=datetime(x.year,x.month,x.day,tzinfo=CAIRO);return a,a+timedelta(days=1)
+    with Session() as db:
+        def ids(x):
+            a,b=rng(x)
+            return sorted({r.telegram_id for r in db.scalars(select(Request).where(Request.kind=='trial',Request.status=='approved',
+                           Request.decided_at>=a,Request.decided_at<b)).all()})
+        today=ids(d); yest=ids(d-timedelta(days=1))
+        a,b=rng(d)
+        times=[r.decided_at for r in db.scalars(select(Request).where(Request.kind=='trial',Request.status=='approved',
+               Request.decided_at>=a,Request.decided_at<b)).all()]
+        new_users=db.scalar(select(func.count(Customer.telegram_id)).where(Customer.created_at>=a,Customer.created_at<b)) or 0
+        paid=sum(1 for t in today if _paid_before(db,t))
+    hours={}
+    for t in times:
+        if t.tzinfo is None:t=t.replace(tzinfo=timezone.utc)
+        h=t.astimezone(CAIRO).hour;hours[h]=hours.get(h,0)+1
+    now=datetime.now(CAIRO)
+    lines=[f'🎁 التجارب الجديدة — {d.isoformat()} (بتوقيت القاهرة)'+(f' لحد الساعة {now:%H:%M}' if d==now.date() else ''),
+           f'اتفعّلت: {len(today)} تجربة',
+           f'دخلوا البوت لأول مرة: {new_users} عميل',
+           f'امبارح كله: {len(yest)} تجربة']
+    if paid:lines.append(f'منهم اشتركوا بالفعل: {paid}')
+    if hours:
+        lines+=['','بالساعة:']+[f'  {h:02d}:00 — {n}' for h,n in sorted(hours.items())]
+    return '\n'.join(lines)
+
 def trial_day_report(admin,day=None,auto=False):
     """كل عميل في التجربة: أخد كام توصية النهارده ونتيجة يومه — رسالة ملخص + ملف إكسيل."""
     from common import trial_group, _ledger
@@ -1415,6 +1448,7 @@ def admin_menu():
             [{'text':'📣 رسالة جماعية','callback_data':'adm:bcast'}],
             [{'text':'📄 ملف العملاء','callback_data':'adm:csv'},{'text':'📬 حالة الرسائل','callback_data':'adm:queue'}],
             [{'text':'📊 تقرير التوصيات (إكسيل)','callback_data':'adm:sigrep'},{'text':'📋 تقرير التجربة النهارده','callback_data':'adm:trialday'}],
+            [{'text':'🎁 التجارب الجديدة النهارده','callback_data':'adm:newtrials'}],
             [{'text':'❓ كل الأوامر','callback_data':'adm:help'},{'text':'👁️ قائمة العميل','callback_data':'adm:custmenu'}]]
 
 
@@ -1662,6 +1696,7 @@ ADMIN_HELP=('📖 أوامر الإدارة (كلها موجودة كأزرار 
             '/month ID [شهور] — تفعيل/تجديد الاشتراك الشهري\n'
             '/period ID من لحد — اشتراك لفترة محددة (التواريخ YYYY-MM-DD)\n'
             '/fix السهم السعر [YYYY-MM-DD] — تصحيح سعر إغلاق توصية اتقفلت على سعر غلط\n'
+            '/newtrials [YYYY-MM-DD] — عدد التجارب الجديدة النهارده لحد دلوقتي (بتوقيت القاهرة)\n'
             '/trialday [YYYY-MM-DD] — تقرير عملاء التجربة ليوم: كل عميل أخد كام توصية ونتيجة يومه (بيتبعت لوحده 4:20 بعد القفلة)\n'
             '/weekoffer [أيام] — عرض تمديد التجربة أسبوع للي تجربتهم خلصت ولسه ما اشتركوش (من غير رقم = الكل)\n'
             '/trialreopen [حد العائد] [preview] — تجربة إضافية للي تجربتهم خلصت وعائدهم أقل من الحد (preview = معاينة من غير إرسال)\n'
@@ -1686,6 +1721,7 @@ def admin_callback(uid,data):
     if a=='custmenu':send(uid,'قائمة العميل كما يراها العملاء:',MAIN_MENU);return None
     if a=='help':return ADMIN_HELP,[[{'text':'🏠 القائمة','callback_data':'adm:menu'}]]
     if a=='csv':send_customers(uid);return None
+    if a=='newtrials':send(uid,new_trials_text());return None
     if a=='trialday':
         send(uid,'⏳ بيجهّز التقرير...');trial_day_report(uid);return None
     if a=='sigrep':
@@ -1886,6 +1922,11 @@ def process(update):
                  +('\n'+', '.join(str(t) for t in sent) if sent else ''));return
         # الإدارة: /trialreopen [حد العائد] [preview] ← يفتح تجربة إضافية للي تجربتهم خلصت وإجمالي عائدهم أقل من الحد (افتراضي TRIAL_MIN_RETURN)
         # الإدارة: /trialday [YYYY-MM-DD] ← تقرير عملاء التجربة ليوم (افتراضي النهارده)
+        # الإدارة: /newtrials [YYYY-MM-DD] ← عدد التجارب الجديدة النهارده لحد دلوقتي (بتوقيت القاهرة)
+        if uid in ADMINS and cmd=='/newtrials':
+            p=text.split()
+            d=p[1] if len(p)>1 and re.fullmatch(r'\d{4}-\d{2}-\d{2}',p[1]) else None
+            send(uid,new_trials_text(d));return
         if uid in ADMINS and cmd=='/trialday':
             p=text.split()
             d=p[1] if len(p)>1 and re.fullmatch(r'\d{4}-\d{2}-\d{2}',p[1]) else None
