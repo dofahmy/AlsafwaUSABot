@@ -635,11 +635,31 @@ def trial_day_report(admin,day=None,auto=False):
                          'state':'في التجربة' if eligible(db,tid) else 'تجربته خلصت'})
             for sid,d,sym,tm,entry,k,pct in today:
                 detail.append([tid,rows[-1]['user'],trial_group(tid)+1,sym,tm,entry,RES_AR.get(k,k),round(pct,2) if pct is not None else ''])
+        # كل توصية: وصلت لأنهي مجموعات وكام عميل تجربة
+        from common import is_trial_only
+        per_sig=[]
+        for sid in sorted(sids,key=lambda x:':'.join(x.split(':')[2:4])):
+            got=set(db.scalars(select(Delivery.telegram_id).join(Event,Event.id==Delivery.event_id)
+                               .where(Event.kind=='open',Event.signal_id==sid)).all())
+            tr=[t for t in got if is_trial_only(db,t)]
+            per_sig.append((sid.split(':')[1],':'.join(sid.split(':')[2:4]),sorted({trial_group(t)+1 for t in tr}),len(tr)))
+        # عملاء التجربة الشغالين اللي ما وصلهمش ولا توصية النهارده
+        active_trial=[c.telegram_id for c in db.scalars(select(Customer)).all()
+                      if is_trial_only(db,c.telegram_id) and eligible(db,c.telegram_id)]
+        got_today=set(db.scalars(select(Delivery.telegram_id).join(Event,Event.id==Delivery.event_id)
+                                 .where(Event.kind=='open',Event.signal_id.in_(sids))).all())
+        none_today=[t for t in active_trial if t not in got_today]
+        none_rows=[]
+        for t in none_today:
+            c=db.get(Customer,t);info=db.get(CustomerInfo,t)
+            none_rows.append([t,('@'+c.username) if c and c.username else '',
+                              ' '.join(x for x in ((info.first_name if info else ''),(info.last_name if info else '')) if x),
+                              trial_group(t)+1,c.created_at.astimezone(NY).strftime('%Y-%m-%d %H:%M') if c and c.created_at else ''])
         if auto:
             with Session.begin() as db2:
                 if not _ledger(db2,0,f'trialday:{day}','report',0):return       # اتبعت قبل كده
     if not rows:
-        if not auto:send(admin,f'مفيش عملاء في التجربة أخدوا توصيات يوم {day}.')
+        if not auto:send(admin,f'مفيش عملاء في التجربة أخدوا توصيات يوم {day}.\n👥 عملاء تجربة شغالين: {len(active_trial)}')
         return
     nets=[r['net'] for r in rows]
     win=sum(1 for x in nets if x>0);lose=sum(1 for x in nets if x<0);flat=len(nets)-win-lose
@@ -655,14 +675,25 @@ def trial_day_report(admin,day=None,auto=False):
                      f'متوسط اليوم {_avg(ng):+.1f}% | كسبانين {sum(1 for x in ng if x>0)} خسرانين {sum(1 for x in ng if x<0)}')
     ended=sum(1 for r in rows if r['state']!='في التجربة')
     if ended:lines.append(f'\n🏁 تجربتهم خلصت: {ended} عميل')
+    lines+=['','التوصيات ووصلت لمين من عملاء التجربة:']
+    for sym,tm,gs,n in per_sig:
+        lines.append(f'  {tm} {sym} — المجموعات {"، ".join(map(str,gs)) or "—"} | {n} عميل')
+    lines.append(f'\n👥 عملاء تجربة شغالين ما وصلهمش ولا توصية النهارده: {len(none_rows)}'
+                 +(' ('+'، '.join(f'مجموعة {g}: {sum(1 for r in none_rows if r[3]==g)}' for g in sorted({r[3] for r in none_rows}))+')' if none_rows else ''))
+    if day==datetime.now(NY).strftime('%Y-%m-%d') and datetime.now(NY).hour<16:
+        lines.append('⏳ اليوم لسه ما خلصش: التوصيات المفتوحة نتيجتها مش محسوبة لسه')
     head=[['ID','اليوزر','الاسم','المجموعة','توصيات النهارده','ناجحة','وقف','نهاية اليوم/سعر الشراء','مفتوحة/متوقفة',
            'نتيجة اليوم %','نجاحات التجربة','إجمالي عائد التجربة %','الحالة']]
     body=[[r['tid'],r['user'],r['name'],r['grp'],r['n'],r['w'],r['l'],r['o'],r['op'],r['net'],r['wins'],r['tot'],r['state']]
           for r in sorted(rows,key=lambda x:x['net'])]
-    data=_xlsx([('ملخص اليوم',head+body),('التوصيات',[['ID','اليوزر','المجموعة','السهم','الوقت (نيويورك)','سعر الشراء','النتيجة','العائد %']]+detail)])
-    try:send_document(admin,data,f'safwa_trial_day_{day}.xlsx','\n'.join(lines)[:1000])
+    data=_xlsx([('ملخص اليوم',head+body),('التوصيات',[['ID','اليوزر','المجموعة','السهم','الوقت (نيويورك)','سعر الشراء','النتيجة','العائد %']]+detail),
+                ('ما وصلهمش توصيات',[['ID','اليوزر','الاسم','المجموعة','دخل البوت (نيويورك)']]+none_rows)])
+    text='\n'.join(lines)
+    try:
+        send_document(admin,data,f'safwa_trial_day_{day}.xlsx',text if len(text)<=1000 else f'📋 تقرير عملاء التجربة — {day}')
+        if len(text)>1000:send(admin,text[:4000])
     except Exception:
-        LOG.exception('trial day report');send(admin,'\n'.join(lines))
+        LOG.exception('trial day report');send(admin,text[:4000])
 
 
 def auto_trial_day_report():
