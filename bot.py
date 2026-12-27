@@ -595,6 +595,86 @@ def trial_summary(tid):
     return out+'\n'
 
 
+# ===== التقرير اليومي لعملاء التجربة =====
+TRIAL_DAY_REPORT=os.getenv('TRIAL_DAY_REPORT','1')!='0'       # بيتبعت للإدارة لوحده الساعة 4:20 بعد قفلة السوق
+
+
+def _avg(x):
+    x=list(x);return sum(x)/len(x) if x else 0.0
+
+
+def trial_day_report(admin,day=None,auto=False):
+    """كل عميل في التجربة: أخد كام توصية النهارده ونتيجة يومه — رسالة ملخص + ملف إكسيل."""
+    from common import trial_group, _ledger
+    day=day or datetime.now(NY).strftime('%Y-%m-%d')
+    with Session() as db:
+        sids=set(db.scalars(select(Event.signal_id).where(Event.kind=='open',Event.signal_id.like(f'{day}:%'))).all())
+        if not sids:
+            if not auto:send(admin,f'مفيش توصيات يوم {day}.')
+            return
+        tids=set(db.scalars(select(Delivery.telegram_id).join(Event,Event.id==Delivery.event_id)
+                            .where(Event.kind=='open',Event.signal_id.in_(sids),Delivery.status=='sent')).all())
+        cache={};rows=[];detail=[]
+        for tid in sorted(tids):
+            cr=db.get(Credit,tid)
+            if not cr or cr.mode!='trial' or _paid_before(db,tid):continue
+            allrows=customer_signals(db,tid,cache)
+            today=[r for r in allrows if r[1]==day]
+            if not today:continue
+            w,l,rets=_sig_totals(today)
+            _,_,all_rets=_sig_totals(allrows)
+            c=db.get(Customer,tid);info=db.get(CustomerInfo,tid)
+            name=' '.join(x for x in ((info.first_name if info else ''),(info.last_name if info else '')) if x)
+            other=sum(1 for r in today if r[5] in ('eod','exit_entry'))
+            openc=sum(1 for r in today if r[5] in ('open','activated','halted'))
+            canc=sum(1 for r in today if r[5]=='cancelled')
+            net=round(sum(rets),2)
+            rows.append({'tid':tid,'user':('@'+c.username) if c and c.username else '','name':name,'grp':trial_group(tid)+1,
+                         'n':len(today)-canc,'w':w,'l':l,'o':other,'op':openc,'net':net,
+                         'wins':cr.trial_wins,'tot':round(sum(all_rets),2) if all_rets else 0.0,
+                         'state':'في التجربة' if eligible(db,tid) else 'تجربته خلصت'})
+            for sid,d,sym,tm,entry,k,pct in today:
+                detail.append([tid,rows[-1]['user'],trial_group(tid)+1,sym,tm,entry,RES_AR.get(k,k),round(pct,2) if pct is not None else ''])
+        if auto:
+            with Session.begin() as db2:
+                if not _ledger(db2,0,f'trialday:{day}','report',0):return       # اتبعت قبل كده
+    if not rows:
+        if not auto:send(admin,f'مفيش عملاء في التجربة أخدوا توصيات يوم {day}.')
+        return
+    nets=[r['net'] for r in rows]
+    win=sum(1 for x in nets if x>0);lose=sum(1 for x in nets if x<0);flat=len(nets)-win-lose
+    lines=[f'📋 تقرير عملاء التجربة — {day}',
+           f'العملاء اللي أخدوا توصيات: {len(rows)} | التوصيات اللي طلعت: {len(sids)}',
+           f'✅ كسبانين: {win} ({win/len(rows):.0%}) | ❌ خسرانين: {lose} ({lose/len(rows):.0%}) | ➖ متعادلين: {flat}',
+           f'متوسط نتيجة اليوم: {_avg(nets):+.1f}% | أحسن عميل {max(nets):+.1f}% | أوحش عميل {min(nets):+.1f}%',
+           f'متوسط التوصيات للعميل: {_avg([r["n"] for r in rows]):.1f}','',
+           'حسب المجموعة:']
+    for g in sorted({r['grp'] for r in rows}):
+        rg=[r for r in rows if r['grp']==g];ng=[r['net'] for r in rg]
+        lines.append(f'  المجموعة {g}: {len(rg)} عميل | توصيات {_avg([r["n"] for r in rg]):.1f} | '
+                     f'متوسط اليوم {_avg(ng):+.1f}% | كسبانين {sum(1 for x in ng if x>0)} خسرانين {sum(1 for x in ng if x<0)}')
+    ended=sum(1 for r in rows if r['state']!='في التجربة')
+    if ended:lines.append(f'\n🏁 تجربتهم خلصت: {ended} عميل')
+    head=[['ID','اليوزر','الاسم','المجموعة','توصيات النهارده','ناجحة','وقف','نهاية اليوم/سعر الشراء','مفتوحة/متوقفة',
+           'نتيجة اليوم %','نجاحات التجربة','إجمالي عائد التجربة %','الحالة']]
+    body=[[r['tid'],r['user'],r['name'],r['grp'],r['n'],r['w'],r['l'],r['o'],r['op'],r['net'],r['wins'],r['tot'],r['state']]
+          for r in sorted(rows,key=lambda x:x['net'])]
+    data=_xlsx([('ملخص اليوم',head+body),('التوصيات',[['ID','اليوزر','المجموعة','السهم','الوقت (نيويورك)','سعر الشراء','النتيجة','العائد %']]+detail)])
+    try:send_document(admin,data,f'safwa_trial_day_{day}.xlsx','\n'.join(lines)[:1000])
+    except Exception:
+        LOG.exception('trial day report');send(admin,'\n'.join(lines))
+
+
+def auto_trial_day_report():
+    if not TRIAL_DAY_REPORT:return
+    now=datetime.now(NY)
+    if now.weekday()>=5 or not (now.hour==16 and now.minute>=20 or now.hour>=17):return
+    for a in ADMINS:
+        try:trial_day_report(a,now.strftime('%Y-%m-%d'),auto=True)
+        except Exception:LOG.exception('auto trial day report')
+        break           # العلامة بتتحط مرة واحدة؛ الإدارة التانية بتاخد التقرير من الأمر
+
+
 def check_expiries():
     """كل دقيقة: أي تجربة أو اشتراك خلص ← رسالة للعميل، والقوايم تختفي ويفضل زرار خدمة العملاء بس."""
     from common import _ledger
@@ -612,6 +692,8 @@ def check_expiries():
         except Exception:LOG.warning('monthly reminder to %s failed',tid)
     try:release_trial_holds()
     except Exception:LOG.exception('trial holds')
+    try:auto_trial_day_report()
+    except Exception:LOG.exception('trial day report')
     with Session.begin() as db:
         ended,back=[],[]
         for c in db.scalars(select(Customer).where(Customer.status.in_(('active','expired')))).all():
@@ -1087,7 +1169,7 @@ def start_trial_now(tid):
 
 
 WELCOME_TRIAL=(f'أهلًا بك في الصفوة 👑\n'
-               f'🎁 تم تفعيل تجربتك المجانية تلقائيًا: ستصلك التوصيات هنا فور صدورها حتى تحقيق {TRIAL_WINS} توصيات ناجحة '
+               f'🎁 تم تفعيل تجربتك المجانية تلقائيًا: ستصلك مجموعة من توصياتنا اليومية هنا فور صدورها حتى تحقيق {TRIAL_WINS} توصيات ناجحة '
                '(التوصية الناجحة = وصلت للهدف الأول).')
 
 
@@ -1163,7 +1245,7 @@ def auto_trial(tid,phone=''):
         db.add(req)
     who,_=_who(tid)
     _notify_admins(f'🎁 تم تفعيل تجربة مجانية تلقائيًا\nالعميل: {who}\nالـ ID: {tid}\nالرقم: +{phone}',tid=tid)
-    return (f'🎉 تم تفعيل التجربة المجانية: ستصلك التوصيات حتى تحقيق {TRIAL_WINS} توصيات ناجحة '
+    return (f'🎉 تم تفعيل التجربة المجانية: ستصلك مجموعة من توصياتنا اليومية حتى تحقيق {TRIAL_WINS} توصيات ناجحة '
             '(التوصية الناجحة = وصلت للهدف الأول).\n'
             'ستصلك التوصيات الجديدة هنا فور صدورها.\n'
             'وبعد انتهاء التجربة يمكنك الاشتراك بباقات التوصيات من «💳 اشترك الآن».')
@@ -1301,7 +1383,7 @@ def admin_menu():
     return [[{'text':'👥 العملاء','callback_data':'adm:groups'},{'text':'🔎 بحث عن عميل','callback_data':'adm:search'}],
             [{'text':'📣 رسالة جماعية','callback_data':'adm:bcast'}],
             [{'text':'📄 ملف العملاء','callback_data':'adm:csv'},{'text':'📬 حالة الرسائل','callback_data':'adm:queue'}],
-            [{'text':'📊 تقرير التوصيات (إكسيل)','callback_data':'adm:sigrep'}],
+            [{'text':'📊 تقرير التوصيات (إكسيل)','callback_data':'adm:sigrep'},{'text':'📋 تقرير التجربة النهارده','callback_data':'adm:trialday'}],
             [{'text':'❓ كل الأوامر','callback_data':'adm:help'},{'text':'👁️ قائمة العميل','callback_data':'adm:custmenu'}]]
 
 
@@ -1549,6 +1631,7 @@ ADMIN_HELP=('📖 أوامر الإدارة (كلها موجودة كأزرار 
             '/month ID [شهور] — تفعيل/تجديد الاشتراك الشهري\n'
             '/period ID من لحد — اشتراك لفترة محددة (التواريخ YYYY-MM-DD)\n'
             '/fix السهم السعر [YYYY-MM-DD] — تصحيح سعر إغلاق توصية اتقفلت على سعر غلط\n'
+            '/trialday [YYYY-MM-DD] — تقرير عملاء التجربة ليوم: كل عميل أخد كام توصية ونتيجة يومه (بيتبعت لوحده 4:20 بعد القفلة)\n'
             '/weekoffer [أيام] — عرض تمديد التجربة أسبوع للي تجربتهم خلصت ولسه ما اشتركوش (من غير رقم = الكل)\n'
             '/trialreopen [حد العائد] [preview] — تجربة إضافية للي تجربتهم خلصت وعائدهم أقل من الحد (preview = معاينة من غير إرسال)\n'
             '/trialoffer [أيام] — عرض الاشتراك للي تجربتهم خلصت آخر N يوم (افتراضي 2) ولسه ما اشتركوش\n'
@@ -1572,6 +1655,8 @@ def admin_callback(uid,data):
     if a=='custmenu':send(uid,'قائمة العميل كما يراها العملاء:',MAIN_MENU);return None
     if a=='help':return ADMIN_HELP,[[{'text':'🏠 القائمة','callback_data':'adm:menu'}]]
     if a=='csv':send_customers(uid);return None
+    if a=='trialday':
+        send(uid,'⏳ بيجهّز التقرير...');trial_day_report(uid);return None
     if a=='sigrep':
         send(uid,'⏳ بيجهّز التقرير...');send_signals_report(uid,int(p[2]) if len(p)>2 and p[2].isdigit() else None);return None
     if a=='queue':
@@ -1769,6 +1854,11 @@ def process(update):
                  +(f' (و{len(tids)-len(sent)} كان اتبعتلهم قبل كده أو الإرسال فشل)' if len(tids)>len(sent) else '')
                  +('\n'+', '.join(str(t) for t in sent) if sent else ''));return
         # الإدارة: /trialreopen [حد العائد] [preview] ← يفتح تجربة إضافية للي تجربتهم خلصت وإجمالي عائدهم أقل من الحد (افتراضي TRIAL_MIN_RETURN)
+        # الإدارة: /trialday [YYYY-MM-DD] ← تقرير عملاء التجربة ليوم (افتراضي النهارده)
+        if uid in ADMINS and cmd=='/trialday':
+            p=text.split()
+            d=p[1] if len(p)>1 and re.fullmatch(r'\d{4}-\d{2}-\d{2}',p[1]) else None
+            send(uid,'⏳ بيجهّز التقرير...');trial_day_report(uid,d);return
         if uid in ADMINS and cmd=='/trialreopen':
             p=text.split()[1:]
             preview=any(x.lower() in ('preview','معاينة') for x in p)

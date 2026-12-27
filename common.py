@@ -1,6 +1,6 @@
 import os
 from datetime import datetime, timedelta, timezone
-from sqlalchemy import Float, create_engine, Column, Integer, BigInteger, String, DateTime, Text, Boolean, UniqueConstraint, select
+from sqlalchemy import func, Float, create_engine, Column, Integer, BigInteger, String, DateTime, Text, Boolean, UniqueConstraint, select
 from sqlalchemy.orm import declarative_base, sessionmaker
 
 DATABASE_URL = os.getenv('DATABASE_URL', 'sqlite:///./rajih_customers.db')
@@ -274,6 +274,26 @@ def eligible(db, tid):
         h=db.get(TrialHold,tid)
         return bool(h and h.hold)
     return False
+
+
+TRIAL_GROUPS=int(os.getenv('TRIAL_GROUPS','3'))     # عملاء التجربة مقسومين مجموعات؛ كل توصية بتروح لكل المجموعات ما عدا واحدة بالدور (1 = مقفول)
+
+
+def trial_group(tid):
+    return int(tid)%TRIAL_GROUPS if TRIAL_GROUPS>1 else 0
+
+
+def is_trial_only(db, tid):
+    """عميل في التجربة بس: مش مشترك شهري ومعندوش رصيد مدفوع."""
+    c=db.get(Credit,tid)
+    return bool(c and c.mode=='trial' and c.balance<=0 and not monthly_until(db,tid))
+
+
+def trial_rotation_skip(db):
+    """المجموعة اللي التوصية الجديدة مش هتروحلها: بالدور على كل التوصيات (مش متعلّقة بنتيجة أي توصية)."""
+    if TRIAL_GROUPS<=1:return None
+    n=db.scalar(select(func.count(Event.id)).where(Event.kind=='open')) or 0     # التوصية الجديدة نفسها متسجّلة قبل النداء
+    return (n-1+TRIAL_GROUPS-1)%TRIAL_GROUPS
 
 
 def release_trial_hold(db, tid):

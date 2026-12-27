@@ -146,18 +146,18 @@ PATTERNS = [
     (r"رقم حسابك \(ID\): (\d+)",
      T("Your account number (ID): {1}", "شماره حساب شما (ID): {1}", "Tu número de cuenta (ID): {1}", "Номер вашего аккаунта (ID): {1}")),
     # التجربة
-    (r"أهلًا بك في الصفوة 👑\n🎁 تم تفعيل تجربتك المجانية تلقائيًا: ستصلك التوصيات هنا فور صدورها حتى تحقيق (\d+) توصيات ناجحة "
+    (r"أهلًا بك في الصفوة 👑\n🎁 تم تفعيل تجربتك المجانية تلقائيًا: ستصلك مجموعة من توصياتنا اليومية هنا فور صدورها حتى تحقيق (\d+) توصيات ناجحة "
      r"\(التوصية الناجحة = وصلت للهدف الأول\)\.",
-     T("Welcome to Al-Safwa 👑\n🎁 Your free trial has been activated automatically: you will receive signals here as soon as they are issued, until {1} signals succeed (a successful signal = reached Target 1).",
-       "به الصفوه خوش آمدید 👑\n🎁 دوره آزمایشی رایگان شما به طور خودکار فعال شد: توصیه‌ها به محض انتشار همین‌جا برای شما ارسال می‌شود تا زمانی که {1} توصیه موفق شود (توصیه موفق = رسیدن به هدف اول).",
-       "Bienvenido a Al-Safwa 👑\n🎁 Tu prueba gratuita se activó automáticamente: recibirás las señales aquí en cuanto se publiquen, hasta que {1} señales tengan éxito (señal exitosa = alcanzó el objetivo 1).",
-       "Добро пожаловать в Al-Safwa 👑\n🎁 Ваш бесплатный пробный период активирован автоматически: сигналы будут приходить сюда сразу после публикации, пока {1} сигналов не станут успешными (успешный сигнал = достигнута цель 1).")),
-    (r"🎉 تم تفعيل التجربة المجانية: ستصلك التوصيات حتى تحقيق (\d+) توصيات ناجحة \(التوصية الناجحة = وصلت للهدف الأول\)\.\n"
+     T("Welcome to Al-Safwa 👑\n🎁 Your free trial has been activated automatically: you will receive a share of our daily signals here as soon as they are issued, until {1} signals succeed (a successful signal = reached Target 1).",
+       "به الصفوه خوش آمدید 👑\n🎁 دوره آزمایشی رایگان شما به طور خودکار فعال شد: بخشی از توصیه‌های روزانه ما به محض انتشار همین‌جا برای شما ارسال می‌شود تا زمانی که {1} توصیه موفق شود (توصیه موفق = رسیدن به هدف اول).",
+       "Bienvenido a Al-Safwa 👑\n🎁 Tu prueba gratuita se activó automáticamente: recibirás una parte de nuestras señales diarias aquí en cuanto se publiquen, hasta que {1} señales tengan éxito (señal exitosa = alcanzó el objetivo 1).",
+       "Добро пожаловать в Al-Safwa 👑\n🎁 Ваш бесплатный пробный период активирован автоматически: часть наших ежедневных сигналов будет приходить сюда сразу после публикации, пока {1} сигналов не станут успешными (успешный сигнал = достигнута цель 1).")),
+    (r"🎉 تم تفعيل التجربة المجانية: ستصلك مجموعة من توصياتنا اليومية حتى تحقيق (\d+) توصيات ناجحة \(التوصية الناجحة = وصلت للهدف الأول\)\.\n"
      r"ستصلك التوصيات الجديدة هنا فور صدورها\.\nوبعد انتهاء التجربة يمكنك الاشتراك بباقات التوصيات من «💳 اشترك الآن»\.",
-     T("🎉 Your free trial is active: you will receive signals until {1} signals succeed (a successful signal = reached Target 1).\nNew signals will arrive here as soon as they are issued.\nWhen the trial ends, you can subscribe from “💳 Subscribe now”.",
-       "🎉 دوره آزمایشی رایگان فعال شد: توصیه‌ها را تا زمانی که {1} توصیه موفق شود دریافت می‌کنید (توصیه موفق = رسیدن به هدف اول).\nتوصیه‌های جدید به محض انتشار همین‌جا ارسال می‌شود.\nپس از پایان دوره آزمایشی می‌توانید از «💳 اکنون مشترک شوید» اشتراک بگیرید.",
-       "🎉 Tu prueba gratuita está activa: recibirás señales hasta que {1} señales tengan éxito (señal exitosa = alcanzó el objetivo 1).\nLas nuevas señales llegarán aquí en cuanto se publiquen.\nCuando termine la prueba, puedes suscribirte desde «💳 Suscríbete ahora».",
-       "🎉 Пробный период активирован: сигналы будут приходить, пока {1} сигналов не станут успешными (успешный сигнал = достигнута цель 1).\nНовые сигналы будут приходить сюда сразу после публикации.\nПосле окончания пробного периода вы можете оформить подписку через «💳 Подписаться».")),
+     T("🎉 Your free trial is active: you will receive a share of our daily signals until {1} signals succeed (a successful signal = reached Target 1).\nNew signals will arrive here as soon as they are issued.\nWhen the trial ends, you can subscribe from “💳 Subscribe now”.",
+       "🎉 دوره آزمایشی رایگان فعال شد: بخشی از توصیه‌های روزانه ما را تا زمانی که {1} توصیه موفق شود دریافت می‌کنید (توصیه موفق = رسیدن به هدف اول).\nتوصیه‌های جدید به محض انتشار همین‌جا ارسال می‌شود.\nپس از پایان دوره آزمایشی می‌توانید از «💳 اکنون مشترک شوید» اشتراک بگیرید.",
+       "🎉 Tu prueba gratuita está activa: recibirás una parte de nuestras señales diarias hasta que {1} señales tengan éxito (señal exitosa = alcanzó el objetivo 1).\nLas nuevas señales llegarán aquí en cuanto se publiquen.\nCuando termine la prueba, puedes suscribirte desde «💳 Suscríbete ahora».",
+       "🎉 Пробный период активирован: часть наших ежедневных сигналов будет приходить, пока {1} сигналов не станут успешными (успешный сигнал = достигнута цель 1).\nНовые сигналы будут приходить сюда сразу после публикации.\nПосле окончания пробного периода вы можете оформить подписку через «💳 Подписаться».")),
     # النتايج
     (r"📊 نتائج توصياتك — (\S+) (\d{4})",
      T("📊 Your signal results — {M1} {2}", "📊 نتایج توصیه‌های شما — {M1} {2}", "📊 Resultados de tus señales — {M1} de {2}",
