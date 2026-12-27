@@ -2,7 +2,7 @@
 import os, re, time, json, logging
 from datetime import datetime, timezone
 from sqlalchemy import select
-from common import (grant_period, Session, CustomerInfo, BLOCK_MARKS, mark_blocked, unmark_blocked, blocked_ids, Customer, Request, Event, Delivery, HistoricalDelivery, PremarketPost, queue_recent_closed,
+from common import (LastSeen, grant_period, Session, CustomerInfo, BLOCK_MARKS, mark_blocked, unmark_blocked, blocked_ids, Customer, Request, Event, Delivery, HistoricalDelivery, PremarketPost, queue_recent_closed,
                     grant, active, utcnow, Credit, credit, eligible, start_trial, add_credits, has_purchased, TRIAL_WINS, PACKAGE_SIZE,
                     TrialPhone, CreditLedger, ExpertRequest, MonthlySub, monthly_until, grant_month, stop_month,
                     TrialHold, TRIAL_MIN_RETURN, release_trial_hold)
@@ -1449,7 +1449,7 @@ def admin_menu():
             [{'text':'📄 ملف العملاء','callback_data':'adm:csv'},{'text':'📬 حالة الرسائل','callback_data':'adm:queue'}],
             [{'text':'📊 تقرير التوصيات (إكسيل)','callback_data':'adm:sigrep'},{'text':'📋 تقرير التجربة النهارده','callback_data':'adm:trialday'}],
             [{'text':'🎁 التجارب الجديدة النهارده','callback_data':'adm:newtrials'}],
-            [{'text':'❓ كل الأوامر','callback_data':'adm:help'},{'text':'👁️ قائمة العميل','callback_data':'adm:custmenu'}]]
+            [{'text':'❓ كل الأوامر','callback_data':'adm:help'},{'text':'🟢 العملاء الأونلاين','callback_data':'adm:online'}]]
 
 
 def show_admin_menu(uid):
@@ -1696,6 +1696,7 @@ ADMIN_HELP=('📖 أوامر الإدارة (كلها موجودة كأزرار 
             '/month ID [شهور] — تفعيل/تجديد الاشتراك الشهري\n'
             '/period ID من لحد — اشتراك لفترة محددة (التواريخ YYYY-MM-DD)\n'
             '/fix السهم السعر [YYYY-MM-DD] — تصحيح سعر إغلاق توصية اتقفلت على سعر غلط\n'
+            '/online — عدد العملاء الأونلاين دلوقتي (اللي استخدموا البوت آخر 5 دقايق) وتفاصيلهم\n'
             '/newtrials [YYYY-MM-DD] — عدد التجارب الجديدة النهارده لحد دلوقتي (بتوقيت القاهرة)\n'
             '/trialday [YYYY-MM-DD] — تقرير عملاء التجربة ليوم: كل عميل أخد كام توصية ونتيجة يومه (بيتبعت لوحده 4:20 بعد القفلة)\n'
             '/weekoffer [أيام] — عرض تمديد التجربة أسبوع للي تجربتهم خلصت ولسه ما اشتركوش (من غير رقم = الكل)\n'
@@ -1721,6 +1722,9 @@ def admin_callback(uid,data):
     if a=='custmenu':send(uid,'قائمة العميل كما يراها العملاء:',MAIN_MENU);return None
     if a=='help':return ADMIN_HELP,[[{'text':'🏠 القائمة','callback_data':'adm:menu'}]]
     if a=='csv':send_customers(uid);return None
+    if a=='online':
+        if len(p)>2:return online_details(ONLINE_MIN if p[2]=='d' else 60)
+        return online_text()
     if a=='newtrials':send(uid,new_trials_text());return None
     if a=='trialday':
         send(uid,'⏳ بيجهّز التقرير...');trial_day_report(uid);return None
@@ -1777,6 +1781,60 @@ def admin_callback(uid,data):
     return 'اختاري من القائمة.',admin_menu()
 
 
+ONLINE_MIN=int(os.getenv('ONLINE_MINUTES','5'))
+_seen_cache={}
+def touch_seen(tid,action=''):
+    """يسجّل آخر نشاط للعميل (مرة كل 30 ثانية بالكتير علشان ما نتقلش على القاعدة)."""
+    if not tid or tid in ADMINS:return
+    now=time.time()
+    if now-_seen_cache.get(tid,0)<30:return
+    _seen_cache[tid]=now
+    try:
+        with Session.begin() as db:
+            r=db.get(LastSeen,tid)
+            if r:r.seen_at=utcnow();r.action=(action or '')[:64]
+            else:db.add(LastSeen(telegram_id=tid,seen_at=utcnow(),action=(action or '')[:64]))
+    except Exception:LOG.exception('touch_seen')
+
+def _online_rows(minutes):
+    since=utcnow()-timedelta(minutes=minutes)
+    with Session() as db:
+        out=[]
+        for r in db.scalars(select(LastSeen).where(LastSeen.seen_at>=since).order_by(LastSeen.seen_at.desc())).all():
+            c=db.get(Customer,r.telegram_id);info=db.get(CustomerInfo,r.telegram_id);cr=db.get(Credit,r.telegram_id)
+            ok=eligible(db,r.telegram_id);mode=cr.mode if cr else 'none'
+            state=('مشترك' if mode=='paid' and ok else 'تجربة' if mode=='trial' and ok else
+                   'اشتراكه خلص' if mode=='paid' else 'تجربته خلصت' if mode=='trial' else 'جديد')
+            seen=r.seen_at if r.seen_at.tzinfo else r.seen_at.replace(tzinfo=timezone.utc)
+            out.append(dict(tid=r.telegram_id,user=('@'+c.username) if c and c.username else '',
+                            name=' '.join(x for x in ((info.first_name if info else '') or '',(info.last_name if info else '') or '') if x),
+                            state=state,ago=int((utcnow()-seen).total_seconds()//60),action=r.action or ''))
+    return out
+
+def online_text():
+    now=_online_rows(ONLINE_MIN);m15=_online_rows(15);h1=_online_rows(60);d1=_online_rows(1440)
+    by={}
+    for r in now:by[r['state']]=by.get(r['state'],0)+1
+    lines=[f'🟢 العملاء الأونلاين دلوقتي (آخر {ONLINE_MIN} دقايق): {len(now)}']
+    if by:lines.append('  '+' | '.join(f'{k}: {v}' for k,v in sorted(by.items(),key=lambda x:-x[1])))
+    lines+=[f'آخر 15 دقيقة: {len(m15)}',f'آخر ساعة: {len(h1)}',f'آخر 24 ساعة: {len(d1)}',
+            '','ملحوظة: تيليجرام مش بيقول للبوت مين فاتح التطبيق، فالأونلاين هنا = اللي كتب أو داس زرار في البوت في الوقت ده.']
+    kb=[[{'text':'👥 تفاصيلهم','callback_data':'adm:online:d'},{'text':'🔄 تحديث','callback_data':'adm:online'}],
+        [{'text':'🕐 تفاصيل آخر ساعة','callback_data':'adm:online:h'}],
+        [{'text':'🏠 القائمة','callback_data':'adm:menu'}]]
+    return '\n'.join(lines),kb
+
+def online_details(minutes):
+    rows=_online_rows(minutes)
+    if not rows:return f'مفيش عملاء نشطين في آخر {minutes} دقيقة.',None
+    head=f'👥 النشطين في آخر {minutes} دقيقة ({len(rows)}):'
+    lines=[f"{i}. {r['user'] or r['name'] or r['tid']} — {r['state']} — من {r['ago']} د"+(f" — {r['action']}" if r['action'] else '')
+           for i,r in enumerate(rows[:60],1)]
+    kb=[[{'text':f"🔎 {(r['user'] or r['name'] or str(r['tid']))[:24]}",'callback_data':f"adm:c:{r['tid']}"}] for r in rows[:20]]
+    kb.append([{'text':'⬅️ رجوع','callback_data':'adm:online'}])
+    more=f'\n… و{len(rows)-60} كمان' if len(rows)>60 else ''
+    return head+'\n'+'\n'.join(lines)+more,kb
+
 def process(update):
     msg=update.get('message')
     cb=update.get('callback_query')
@@ -1785,6 +1843,7 @@ def process(update):
     save_profile((cb or {}).get('from') or ((msg or {}).get('from') if msg and msg.get('chat',{}).get('type')=='private' else None))
     if who_id and (cb or (msg and msg['chat']['type']=='private')):
         ensure_user(who_id,((cb or msg).get('from') or {}).get('username',''))
+        touch_seen(who_id,(cb or {}).get('data') or ((msg or {}).get('text') or '')[:40])
         if start_trial_now(who_id):                         # أول دخول: التجربة بتتفعّل لوحدها
             welcome_new(who_id)
             if msg and ((msg.get('text') or '').strip().split('@')[0].lower() in ('/start','')):
@@ -1923,6 +1982,8 @@ def process(update):
         # الإدارة: /trialreopen [حد العائد] [preview] ← يفتح تجربة إضافية للي تجربتهم خلصت وإجمالي عائدهم أقل من الحد (افتراضي TRIAL_MIN_RETURN)
         # الإدارة: /trialday [YYYY-MM-DD] ← تقرير عملاء التجربة ليوم (افتراضي النهارده)
         # الإدارة: /newtrials [YYYY-MM-DD] ← عدد التجارب الجديدة النهارده لحد دلوقتي (بتوقيت القاهرة)
+        if uid in ADMINS and cmd=='/online':
+            t,kb=online_text();send(uid,t,kb);return
         if uid in ADMINS and cmd=='/newtrials':
             p=text.split()
             d=p[1] if len(p)>1 and re.fullmatch(r'\d{4}-\d{2}-\d{2}',p[1]) else None

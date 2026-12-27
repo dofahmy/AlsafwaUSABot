@@ -161,6 +161,13 @@ class TrialHold(Base):
     trial_ret=Column(Float)                              # إجمالي عائد التوصيات المقفولة في التجربة
     updated_at=Column(DateTime(timezone=True),default=utcnow)
 
+class LastSeen(Base):
+    """آخر مرة العميل كتب أو داس زرار في البوت (تيليجرام مش بيدّي للبوت حالة الأونلاين نفسها)."""
+    __tablename__='last_seen'
+    telegram_id=Column(BigInteger,primary_key=True)
+    seen_at=Column(DateTime(timezone=True),default=utcnow,index=True)
+    action=Column(String(64))
+
 Base.metadata.create_all(engine)
 
 TRIAL_MIN_RETURN=float(os.getenv('TRIAL_MIN_RETURN','30'))   # ٠ = التجربة تخلص بالـ٥ نجاحات بس
