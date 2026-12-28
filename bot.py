@@ -652,6 +652,13 @@ def new_trials_text(day=None):
         lines+=['','بالساعة:']+[f'  {h:02d}:00 — {n}' for h,n in sorted(hours.items())]
     return '\n'.join(lines)
 
+def _dist_txt(rows):
+    """كام عميل خد كام توصية — أرقام صحيحة: «5 توصيات: 120 عميل • 4 توصيات: 60 عميل»."""
+    from collections import Counter
+    c=Counter(r['n'] for r in rows)
+    return ' • '.join(f'{_count(k,"توصية","توصيات")}: {v} عميل' for k,v in sorted(c.items(),reverse=True))
+
+
 def trial_day_report(admin,day=None,auto=False):
     """كل عميل في التجربة: أخد كام توصية النهارده ونتيجة يومه — رسالة ملخص + ملف إكسيل."""
     from common import trial_group, _ledger
@@ -693,8 +700,9 @@ def trial_day_report(admin,day=None,auto=False):
             tr=[t for t in got if is_trial_only(db,t)]
             per_sig.append((sid.split(':')[1],':'.join(sid.split(':')[2:4]),sorted({trial_group(t)+1 for t in tr}),len(tr)))
         # عملاء التجربة الشغالين اللي ما وصلهمش ولا توصية النهارده
-        active_trial=[c.telegram_id for c in db.scalars(select(Customer)).all()
-                      if is_trial_only(db,c.telegram_id) and eligible(db,c.telegram_id)]
+        _cr,_mon,_hold=_bulk_state(db)
+        active_trial=[t for t in db.scalars(select(Customer.telegram_id)).all()
+                      if (c_:=_cr.get(t)) and c_.mode=='trial' and c_.balance<=0 and t not in _mon and _ok_bulk(t,c_,_mon,_hold)]
         got_today=set(db.scalars(select(Delivery.telegram_id).join(Event,Event.id==Delivery.event_id)
                                  .where(Event.kind=='open',Event.signal_id.in_(sids))).all())
         none_today=[t for t in active_trial if t not in got_today]
@@ -716,12 +724,13 @@ def trial_day_report(admin,day=None,auto=False):
            f'العملاء اللي أخدوا توصيات: {len(rows)} | التوصيات اللي طلعت: {len(sids)}',
            f'✅ كسبانين: {win} ({win/len(rows):.0%}) | ❌ خسرانين: {lose} ({lose/len(rows):.0%}) | ➖ متعادلين: {flat}',
            f'متوسط نتيجة اليوم: {_avg(nets):+.1f}% | أحسن عميل {max(nets):+.1f}% | أوحش عميل {min(nets):+.1f}%',
-           f'متوسط التوصيات للعميل: {_avg([r["n"] for r in rows]):.1f}','',
+           'عدد التوصيات اللي وصلت لكل عميل: '+_dist_txt(rows),'',
            'حسب المجموعة:']
     for g in sorted({r['grp'] for r in rows}):
         rg=[r for r in rows if r['grp']==g];ng=[r['net'] for r in rg]
-        lines.append(f'  المجموعة {g}: {len(rg)} عميل | توصيات {_avg([r["n"] for r in rg]):.1f} | '
-                     f'متوسط اليوم {_avg(ng):+.1f}% | كسبانين {sum(1 for x in ng if x>0)} خسرانين {sum(1 for x in ng if x<0)}')
+        lines.append(f'  المجموعة {g}: {len(rg)} عميل | '
+                     f'متوسط اليوم {_avg(ng):+.1f}% | كسبانين {sum(1 for x in ng if x>0)} خسرانين {sum(1 for x in ng if x<0)}\n'
+                     f'     التوصيات: {_dist_txt(rg)}')
     ended=sum(1 for r in rows if r['state']!='في التجربة')
     if ended:lines.append(f'\n🏁 تجربتهم خلصت: {ended} عميل')
     lines+=['','التوصيات ووصلت لمين من عملاء التجربة:']
@@ -749,8 +758,12 @@ def auto_trial_day_report():
     if not TRIAL_DAY_REPORT:return
     now=datetime.now(NY)
     if now.weekday()>=5 or not (now.hour==16 and now.minute>=20 or now.hour>=17):return
+    day=now.strftime('%Y-%m-%d')
+    with Session() as db:                # اتبعت النهارده؟ ← ما نحسبش التقرير كل دقيقة (كان بيعطّل البوت طول الليل)
+        if db.scalar(select(CreditLedger.id).where(CreditLedger.telegram_id==0,CreditLedger.ref==f'trialday:{day}',
+                                                    CreditLedger.kind=='report')):return
     for a in ADMINS:
-        try:trial_day_report(a,now.strftime('%Y-%m-%d'),auto=True)
+        try:trial_day_report(a,day,auto=True)
         except Exception:LOG.exception('auto trial day report')
         break           # العلامة بتتحط مرة واحدة؛ الإدارة التانية بتاخد التقرير من الأمر
 
@@ -776,9 +789,10 @@ def check_expiries():
     except Exception:LOG.exception('trial day report')
     with Session.begin() as db:
         ended,back=[],[]
+        crs,mon,hold=_bulk_state(db)
         for c in db.scalars(select(Customer).where(Customer.status.in_(('active','expired')))).all():
-            ok=eligible(db,c.telegram_id)
-            cr=db.get(Credit,c.telegram_id)
+            cr=crs.get(c.telegram_id)
+            ok=_ok_bulk(c.telegram_id,cr,mon,hold)
             if c.status=='active' and not ok and cr and cr.mode!='none':
                 c.status='expired';ended.append((c.telegram_id,_paid_before(db,c.telegram_id),_monthly_ended(db,c.telegram_id)))
             elif c.status=='expired' and ok:                  # رجعله رصيد (تعويض أو شراء)
@@ -814,39 +828,37 @@ def check_expiries():
 
 
 def send_customers(admin):
-    """كل العملا: الـ ID واليوزر والحالة والرصيد — رسالة ملخص + ملف CSV فيه كل التفاصيل."""
-    import csv,io
+    """العملا الحاليين بس (مشتركين + في التجربة): رسالة ملخص + ملف إكسيل بالتفاصيل."""
+    from common import trial_group
     with Session() as db:
-        custs=db.scalars(select(Customer).order_by(Customer.created_at)).all()
+        grp=_all_groups(db)
+        cur=[t for t,g in grp.items() if g in ('paid','trial') and t not in ADMINS]
+        custs={c.telegram_id:c for c in db.scalars(select(Customer).where(Customer.telegram_id.in_(cur))).all()} if cur else {}
+        infos={i.telegram_id:i for i in db.scalars(select(CustomerInfo).where(CustomerInfo.telegram_id.in_(cur))).all()} if cur else {}
+        phones=dict(db.execute(select(TrialPhone.telegram_id,TrialPhone.phone).where(TrialPhone.telegram_id.in_(cur))).all()) if cur else {}
+        bought=set(db.scalars(select(CreditLedger.telegram_id).where(CreditLedger.telegram_id.in_(cur),
+                   CreditLedger.kind.in_(('purchase','admin','month','month_admin')))).all()) if cur else set()
         rows=[]
-        for c in custs:
-            cr=db.get(Credit,c.telegram_id)
-            mode=cr.mode if cr else 'none'
-            ok=eligible(db,c.telegram_id)
-            state=('مشترك' if mode=='paid' and ok else 'في التجربة' if mode=='trial' and ok else
-                   'رصيده خلص' if mode=='paid' else 'تجربته خلصت' if mode=='trial' else 'جديد')
-            ph=trial_phone(db,c.telegram_id)
-            rows.append({'ID':c.telegram_id,'username':('@'+c.username) if c.username else '','الموبايل':('+'+ph) if ph else '',
-                         'الحالة':state,'الرصيد':cr.balance if cr else 0,
-                         'الشهري حتى':(monthly_until(db,c.telegram_id).astimezone(NY).strftime('%Y-%m-%d %H:%M') if monthly_until(db,c.telegram_id) else ''),
-                         'نجاحات التجربة':f'{cr.trial_wins}/{TRIAL_WINS}' if cr and mode=='trial' else '',
-                         'اشترى قبل كده':'نعم' if has_purchased(db,c.telegram_id) else '',
-                         'تاريخ الدخول':c.created_at.astimezone(NY).strftime('%Y-%m-%d') if c.created_at else ''})
+        for tid in sorted(cur,key=lambda t:(custs[t].created_at or utcnow()) if t in custs else utcnow()):
+            c=custs.get(tid);cr=db.get(Credit,tid);mu=monthly_until(db,tid);ci=infos.get(tid)
+            name=' '.join(x for x in ((ci.first_name if ci else None),(ci.last_name if ci else None)) if x)
+            rows.append([tid,('@'+c.username) if c and c.username else '',name,('+'+phones[tid]) if phones.get(tid) else '',
+                         'مشترك' if grp[tid]=='paid' else 'في التجربة',
+                         cr.balance if cr else 0,
+                         mu.astimezone(NY).strftime('%Y-%m-%d %H:%M') if mu else '',
+                         f'{cr.trial_wins}/{TRIAL_WINS}' if cr and cr.mode=='trial' else '',
+                         trial_group(tid)+1 if grp[tid]=='trial' else '',
+                         'نعم' if tid in bought else '',
+                         c.created_at.astimezone(NY).strftime('%Y-%m-%d') if c and c.created_at else ''])
     if not rows:
-        send(admin,'لا يوجد عملاء بعد.');return
-    from collections import Counter
-    cnt=Counter(r['الحالة'] for r in rows)
-    head=f'👥 العملاء: {len(rows)}\n'+' — '.join(f'{k}: {v}' for k,v in cnt.items())
-    lines=[f"{r['ID']} {r['username']} — {r['الحالة']}"+(f" ({r['الرصيد']})" if r['الرصيد'] else '') for r in rows]
-    chunk=head+'\n\n'
-    for ln in lines:
-        if len(chunk)+len(ln)>3800:
-            send(admin,chunk);chunk=''
-        chunk+=ln+'\n'
-    if chunk.strip():send(admin,chunk)
-    buf=io.StringIO();w=csv.DictWriter(buf,fieldnames=list(rows[0].keys()));w.writeheader();w.writerows(rows)
-    try:send_document(admin,buf.getvalue().encode('utf-8-sig'),'safwa_customers.csv','كل العملاء بالتفاصيل')
-    except Exception:LOG.exception('customers csv failed')
+        send(admin,'مفيش عملاء حاليين (مشتركين أو في التجربة).');return
+    paid=sum(1 for r in rows if r[4]=='مشترك')
+    head=f'👥 العملاء الحاليين: {len(rows)}\n💳 مشتركين: {paid} — 🎁 في التجربة: {len(rows)-paid}'
+    data=_xlsx([('العملاء الحاليين',[['ID','اليوزر','الاسم','الموبايل','الحالة','الرصيد','الشهري حتى (نيويورك)',
+                 'نجاحات التجربة','مجموعة التجربة','اشترى قبل كده','تاريخ الدخول']]+rows)])
+    try:send_document(admin,data,f'safwa_current_customers_{datetime.now(NY):%Y-%m-%d}.xlsx',head)
+    except Exception:
+        LOG.exception('customers xlsx failed');send(admin,head)
 
 
 def reset_customer(tid):
@@ -1484,6 +1496,41 @@ def show_admin_menu(uid):
     send(uid,'🛠️ لوحة إدارة الصفوة\nاختاري من الأزرار:',admin_menu())
 
 
+def _ack(payload):
+    """رد على ضغطة الزرار — لو اتأخر (التحديث فضل مستني) تيليجرام بيرفضه، فنكمّل عادي من غير ما الأمر يقع."""
+    try:call('answerCallbackQuery',payload)
+    except Exception as e:LOG.info('callback ack skipped: %s',str(e)[:80])
+
+
+def _ok_bulk(tid,c,mon,hold):
+    """نفس eligible() بالظبط بس من بيانات متحمّلة مرة واحدة."""
+    return tid in mon or bool(c and (c.balance>0 or (c.mode=='trial' and (c.trial_wins<TRIAL_WINS or tid in hold))))
+
+
+def _bulk_state(db):
+    now=utcnow()
+    cr={c.telegram_id:c for c in db.scalars(select(Credit)).all()}
+    mon=set()
+    for m in db.scalars(select(MonthlySub)).all():
+        u=m.until if m.until.tzinfo else m.until.replace(tzinfo=timezone.utc)
+        st=m.started_at and (m.started_at if m.started_at.tzinfo else m.started_at.replace(tzinfo=timezone.utc))
+        if u>now and not (st and st>now):mon.add(m.telegram_id)
+    hold=set(db.scalars(select(TrialHold.telegram_id).where(TrialHold.hold==True)).all()) if TRIAL_MIN_RETURN>0 else set()
+    return cr,mon,hold
+
+
+def _all_groups(db):
+    """مجموعة كل العملا مرة واحدة (٤ استعلامات بس بدل آلاف): {tid: 'paid'|'trial'|'expired'|'new'}."""
+    cr,mon,hold=_bulk_state(db)
+    out={}
+    for tid in db.scalars(select(Customer.telegram_id)).all():
+        c=cr.get(tid);mode=c.mode if c else 'none'
+        ok=_ok_bulk(tid,c,mon,hold)
+        out[tid]=('paid' if ok and (mode=='paid' or tid in mon) else 'trial' if ok and mode=='trial'
+                  else 'new' if mode=='none' else 'expired')
+    return out
+
+
 def _group_of(db,c):
     cr=db.get(Credit,c.telegram_id)
     mode=cr.mode if cr else 'none'
@@ -1508,19 +1555,25 @@ def _members(group):
     with Session() as db:
         out=[]
         blocked=blocked_ids(db)
+        grp=_all_groups(db)
+        infos={i.telegram_id:i for i in db.scalars(select(CustomerInfo)).all()}
         for c in db.scalars(select(Customer).order_by(Customer.created_at.desc())).all():
             if c.telegram_id in ADMINS:continue
-            g=_group_of(db,c)
-            if group in ('all',g):out.append((c.telegram_id,_label(db,c),g,c.telegram_id in blocked))
+            g=grp.get(c.telegram_id,'new')
+            if group not in ('all',g):continue
+            ci=infos.get(c.telegram_id)
+            name=' '.join(x for x in ((ci.first_name if ci else None),(ci.last_name if ci else None)) if x)
+            lab=(name or (f'@{c.username}' if c.username else str(c.telegram_id)))[:28]
+            out.append((c.telegram_id,lab,g,c.telegram_id in blocked))
     return out
 
 
 def admin_groups():
     with Session() as db:
         cnt={}
-        for c in db.scalars(select(Customer)).all():
-            if c.telegram_id in ADMINS:continue
-            g=_group_of(db,c);cnt[g]=cnt.get(g,0)+1
+        for tid,g in _all_groups(db).items():
+            if tid in ADMINS:continue
+            cnt[g]=cnt.get(g,0)+1
     total=sum(cnt.values())
     rows=[[{'text':f'👥 الكل ({total})','callback_data':'adm:list:all:0'}]]
     for g in ('paid','trial','expired','new'):
@@ -1651,12 +1704,15 @@ def _search(q):
     qd=''.join(ch for ch in q if ch.isdigit())
     out=[]
     with Session() as db:
+        infos={i.telegram_id:i for i in db.scalars(select(CustomerInfo)).all()}
+        grp=None
         for c in db.scalars(select(Customer)).all():
-            ci=db.get(CustomerInfo,c.telegram_id)
+            ci=infos.get(c.telegram_id)
             hay=' '.join(str(x) for x in (c.telegram_id,c.username or '',ci.first_name if ci else '',ci.last_name if ci else '',
                                          ci.phone if ci else '') if x).lower()
             if q in hay or (len(qd)>=4 and qd in hay.replace(' ','')):
-                out.append((c.telegram_id,_label(db,c),_group_of(db,c)))
+                if grp is None:grp=_all_groups(db)
+                out.append((c.telegram_id,_label(db,c),grp.get(c.telegram_id,'new')))
             if len(out)>=20:break
     return out
 
@@ -1878,7 +1934,7 @@ def process(update):
                 return
         state=expired_state(who_id)
         if state:
-            if cb:call('answerCallbackQuery',{'callback_query_id':cb['id']})
+            if cb:_ack({'callback_query_id':cb['id']})
             data=(cb or {}).get('data','')
             text=((msg or {}).get('text') or '').strip()
             if msg and msg.get('contact'):
@@ -1907,16 +1963,16 @@ def process(update):
                 send(who_id,ended_short(state),expired_kb())
             return
     if cb and cb.get('data')=='buy':
-        call('answerCallbackQuery',{'callback_query_id':cb['id']})
+        _ack({'callback_query_id':cb['id']})
         send_buy(cb['from']['id']);return
     if cb and cb.get('data') in ('pre','contact','expert'):
         uid=cb['from']['id'];ensure_user(uid,cb['from'].get('username',''))
-        call('answerCallbackQuery',{'callback_query_id':cb['id']})
+        _ack({'callback_query_id':cb['id']})
         {'pre':send_premarket,'contact':contact,'expert':expert_request}[cb['data']](uid)
         return
     if cb and cb['from']['id'] in ADMINS and (cb.get('data') or '').startswith('adm:'):
         uid=cb['from']['id']
-        call('answerCallbackQuery',{'callback_query_id':cb['id']})
+        _ack({'callback_query_id':cb['id']})
         r=admin_callback(uid,cb['data'])
         if r is None:return
         if isinstance(r,tuple):send(uid,r[0],r[1])
@@ -1927,9 +1983,9 @@ def process(update):
         response=interact(uid,username,cb.get('data',''))
         kb=MAIN_MENU
         if response is None:                    # البوت بعت رسالته بنفسه (زي طلب رقم الموبايل)
-            call('answerCallbackQuery',{'callback_query_id':cb['id']});return
+            _ack({'callback_query_id':cb['id']});return
         if isinstance(response,tuple):response,kb=response
-        call('answerCallbackQuery',{'callback_query_id':cb['id'],'text':LOC.text(uid,response)[:190] if UI_LANG_AUTO else response[:190],'show_alert':False})
+        _ack({'callback_query_id':cb['id'],'text':LOC.text(uid,response)[:190] if UI_LANG_AUTO else response[:190],'show_alert':False})
         send(uid,response,kb)
         return
     if msg and msg['chat']['type']=='private':
