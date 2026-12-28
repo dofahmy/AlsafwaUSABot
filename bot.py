@@ -62,6 +62,7 @@ WHOP_MONTHLY_PLAN_ID=(os.getenv('WHOP_MONTHLY_PLAN_ID') or ((re.search(r'plan_[A
 WHOP_WEEK_CHECKOUT_URL=(os.getenv('WHOP_WEEK_CHECKOUT_URL') or '').strip()
 WHOP_WEEK_PLAN_ID=(os.getenv('WHOP_WEEK_PLAN_ID') or ((re.search(r'plan_[A-Za-z0-9]+',WHOP_WEEK_CHECKOUT_URL) or re.search(r'[^/?#]+$',WHOP_WEEK_CHECKOUT_URL.split('?')[0].rstrip('/'))).group(0) if WHOP_WEEK_CHECKOUT_URL else '')).strip()
 WEEK_PRICE=(os.getenv('WEEK_PRICE') or '9').strip()
+AUTO_WEEK_OFFER=os.getenv('AUTO_WEEK_OFFER','1')!='0'   # عرض تمديد الأسبوع يتبعت تلقائي مع نهاية التجربة (0 = يدوي بـ /weekoffer بس)
 MONTHLY_PRICE=os.getenv('MONTHLY_PRICE','').strip()
 
 
@@ -414,6 +415,15 @@ def send_trial_offer(tid):
         LOG.warning('trial end offer to %s failed',tid);return False
 
 
+def week_offer_status(tid):
+    """عرض تمديد الأسبوع اتبعت للعميل إمتى (بتوقيت مصر) — فاضي لو ما اتبعتش."""
+    with Session() as db:
+        t=db.scalar(select(CreditLedger.created_at).where(CreditLedger.telegram_id==tid,CreditLedger.kind=='week_offer'))
+    if not t:return ''
+    if t.tzinfo is None:t=t.replace(tzinfo=timezone.utc)
+    return 'اتبعت '+t.astimezone(ZoneInfo('Africa/Cairo')).strftime('%Y-%m-%d %H:%M')+' مصر'
+
+
 def send_week_offer(tid):
     """عرض تمديد التجربة أسبوع — مرة واحدة بس لكل عميل."""
     from common import _ledger
@@ -426,7 +436,13 @@ def send_week_offer(tid):
     try:
         send(tid,text,kb);return True
     except Exception:
-        LOG.warning('week offer to %s failed',tid);return False
+        LOG.warning('week offer to %s failed',tid)
+        try:                              # الإرسال فشل ← نشيل العلامة علشان يتبعت تاني بعدين
+            with Session.begin() as db:
+                db.execute(CreditLedger.__table__.delete().where(CreditLedger.telegram_id==tid,
+                           CreditLedger.ref=='week_offer',CreditLedger.kind=='week_offer'))
+        except Exception:LOG.exception('week offer unmark %s',tid)
+        return False
 
 
 # ===== تقارير التوصيات لكل عميل =====
@@ -772,8 +788,19 @@ def check_expiries():
         try:send(tid,'✅ تم تفعيل اشتراكك، وستصلك التوصيات الجديدة فور صدورها.',MAIN_MENU)
         except Exception:pass
     for tid,paid,monthly in ended:
-        if not paid and TRIAL_END_MSG:   # التجربة خلصت: رسالة + عرض الاشتراك بلينك الدفع الخاص بالعميل
-            send_trial_offer(tid)
+        sent_note=''
+        if not paid:
+            so=send_trial_offer(tid) if TRIAL_END_MSG else None   # التجربة خلصت: رسالة + عرض الاشتراك بلينك الدفع الخاص بالعميل
+            wo=None
+            if AUTO_WEEK_OFFER and WHOP_WEEK_PLAN_ID:
+                time.sleep(1)
+                wo=send_week_offer(tid)
+            st=week_offer_status(tid)
+            if st:wtxt='✅ '+st
+            elif not AUTO_WEEK_OFFER:wtxt='❌ ما اتبعتش (الإرسال التلقائي مقفول)'
+            elif not WHOP_WEEK_PLAN_ID:wtxt='❌ ما اتبعتش (لينك خطة الأسبوع مش متحط)'
+            else:wtxt='❌ الإرسال فشل (غالبًا العميل حاظر البوت)'
+            sent_note=('\n📨 عرض الاشتراك: '+('—' if so is None else '✅' if so else '❌')+'\n📨 عرض التمديد: '+wtxt)
         if paid:
             msg=('انتهى اشتراكك الشهري. يسعدنا استمرارك معنا؛ اضغط «اشترك الآن» لتجديد الاشتراك.' if monthly else
                  ('انتهى رصيدك من التوصيات. يسعدنا استمرارك معنا؛ اضغط «اشترك الآن» لإضافة باقة جديدة.' if SHOW_PACKAGE else
@@ -783,7 +810,7 @@ def check_expiries():
         set_expired_commands(tid,True)
         who,_=_who(tid)
         what='انتهى الاشتراك الشهري للعميل' if monthly and paid else 'انتهى رصيد العميل' if paid else 'انتهت تجربة العميل'
-        _notify_admins(f'⏰ {what} {who} (ID: {tid})',tid=tid)
+        _notify_admins(f'⏰ {what} {who} (ID: {tid})'+sent_note,tid=tid)
 
 
 def send_customers(admin):
@@ -1536,6 +1563,7 @@ def admin_card(admin,tid):
            f'الاشتراك الشهري: {"حتى "+_fmt_date(mu) if mu else "—"}',
            f'رصيد التوصيات: {cr.balance if cr else 0}',
            f'التجربة: {cr.trial_wins}/{TRIAL_WINS}' if cr and cr.mode=='trial' else 'التجربة: —',
+           f'عرض تمديد الأسبوع: {week_offer_status(tid) or "ما اتبعتش"}',
            f'الرقم: {"+"+d["phone"] if d["phone"] else "—"}',
            f'لغة التطبيق: {LANG_AR.get((d["lang"] or "").split("-")[0],d["lang"] or "—")}',
            f'تاريخ الدخول: {joined}']
