@@ -652,6 +652,10 @@ def new_trials_text(day=None):
         lines+=['','بالساعة:']+[f'  {h:02d}:00 — {n}' for h,n in sorted(hours.items())]
     return '\n'.join(lines)
 
+def _aw(d):
+    return d if d.tzinfo else d.replace(tzinfo=timezone.utc)
+
+
 def _dist_txt(rows):
     """كام عميل خد كام توصية — أرقام صحيحة: «5 توصيات: 120 عميل • 4 توصيات: 60 عميل»."""
     from collections import Counter
@@ -699,6 +703,7 @@ def trial_day_report(admin,day=None,auto=False):
                                .where(Event.kind=='open',Event.signal_id==sid)).all())
             tr=[t for t in got if is_trial_only(db,t)]
             per_sig.append((sid.split(':')[1],':'.join(sid.split(':')[2:4]),sorted({trial_group(t)+1 for t in tr}),len(tr)))
+        last_sig=max(tm for _,tm,_,_ in per_sig) if per_sig else None
         # عملاء التجربة الشغالين اللي ما وصلهمش ولا توصية النهارده
         _cr,_mon,_hold=_bulk_state(db)
         active_trial=[t for t in db.scalars(select(Customer.telegram_id)).all()
@@ -707,11 +712,30 @@ def trial_day_report(admin,day=None,auto=False):
                                  .where(Event.kind=='open',Event.signal_id.in_(sids))).all())
         none_today=[t for t in active_trial if t not in got_today]
         none_rows=[]
+        # بدأ التجربة إمتى: آخر موافقة على طلب تجربة، أو آخر «تجربة إضافية» لو أحدث
+        starts={}
+        if none_today:
+            for t_,d_ in db.execute(select(Request.telegram_id,Request.decided_at).where(Request.telegram_id.in_(none_today),
+                                    Request.kind=='trial',Request.status=='approved')).all():
+                if d_ and (t_ not in starts or _aw(d_)>starts[t_]):starts[t_]=_aw(d_)
+            for t_,d_ in db.execute(select(CreditLedger.telegram_id,CreditLedger.created_at).where(CreditLedger.telegram_id.in_(none_today),
+                                    CreditLedger.kind=='trial_reopen')).all():
+                if d_ and (t_ not in starts or _aw(d_)>starts[t_]):starts[t_]=_aw(d_)
         for t in none_today:
-            c=db.get(Customer,t);info=db.get(CustomerInfo,t)
+            c=db.get(Customer,t);info=db.get(CustomerInfo,t);g=trial_group(t)+1
+            st=starts.get(t);stn=st.astimezone(NY) if st else None
+            if stn is None:why='مش معروف بدأ إمتى'
+            elif stn.strftime('%Y-%m-%d')>day:why='بدأ بعد اليوم ده'
+            else:
+                stm=stn.strftime('%H:%M') if stn.strftime('%Y-%m-%d')==day else '00:00'
+                mine=[tm for _,tm,gs,_ in per_sig if tm>=stm and g in gs]
+                why=('بدأ بعد آخر توصية' if last_sig and stm>last_sig else
+                     'ما طلعتش توصية لمجموعته بعد ما بدأ' if not mine else
+                     f'⚠️ كان في التجربة وما وصلهوش {len(mine)} توصية')
             none_rows.append([t,('@'+c.username) if c and c.username else '',
                               ' '.join(x for x in ((info.first_name if info else ''),(info.last_name if info else '')) if x),
-                              trial_group(t)+1,c.created_at.astimezone(NY).strftime('%Y-%m-%d %H:%M') if c and c.created_at else ''])
+                              g,stn.strftime('%Y-%m-%d %H:%M') if stn else '',
+                              c.created_at.astimezone(NY).strftime('%Y-%m-%d %H:%M') if c and c.created_at else '',why])
         if auto:
             with Session.begin() as db2:
                 if not _ledger(db2,0,f'trialday:{day}','report',0):return       # اتبعت قبل كده
@@ -738,6 +762,15 @@ def trial_day_report(admin,day=None,auto=False):
         lines.append(f'  {tm} {sym} — المجموعات {"، ".join(map(str,gs)) or "—"} | {n} عميل')
     lines.append(f'\n👥 عملاء تجربة شغالين ما وصلهمش ولا توصية النهارده: {len(none_rows)}'
                  +(' ('+'، '.join(f'مجموعة {g}: {sum(1 for r in none_rows if r[3]==g)}' for g in sorted({r[3] for r in none_rows}))+')' if none_rows else ''))
+    if none_rows:
+        from collections import Counter
+        wc=Counter('⚠️' if r[6].startswith('⚠️') else r[6] for r in none_rows)
+        order=['بدأ بعد آخر توصية','بدأ بعد اليوم ده','ما طلعتش توصية لمجموعته بعد ما بدأ','مش معروف بدأ إمتى']
+        for k in order:
+            if wc.get(k):lines.append(f'  • {k}: {wc[k]}')
+        bad=[r for r in none_rows if r[6].startswith('⚠️')]
+        lines.append(f'  • ⚠️ كانوا في التجربة وقت توصية لمجموعتهم وما وصلتهمش: {len(bad)}'
+                     +(' — '+'، '.join(str(r[0]) for r in bad[:10])+(' …' if len(bad)>10 else '') if bad else ''))
     if day==datetime.now(NY).strftime('%Y-%m-%d') and datetime.now(NY).hour<16:
         lines.append('⏳ اليوم لسه ما خلصش: التوصيات المفتوحة نتيجتها مش محسوبة لسه')
     head=[['ID','اليوزر','الاسم','المجموعة','توصيات النهارده','ناجحة','وقف','نهاية اليوم/سعر الشراء','مفتوحة/متوقفة',
@@ -745,7 +778,8 @@ def trial_day_report(admin,day=None,auto=False):
     body=[[r['tid'],r['user'],r['name'],r['grp'],r['n'],r['w'],r['l'],r['o'],r['op'],r['net'],r['wins'],r['tot'],r['state']]
           for r in sorted(rows,key=lambda x:x['net'])]
     data=_xlsx([('ملخص اليوم',head+body),('التوصيات',[['ID','اليوزر','المجموعة','السهم','الوقت (نيويورك)','سعر الشراء','النتيجة','العائد %']]+detail),
-                ('ما وصلهمش توصيات',[['ID','اليوزر','الاسم','المجموعة','دخل البوت (نيويورك)']]+none_rows)])
+                ('ما وصلهمش توصيات',[['ID','اليوزر','الاسم','المجموعة','بدأ التجربة (نيويورك)','دخل البوت (نيويورك)','السبب']]
+                                     +sorted(none_rows,key=lambda r:(not r[6].startswith('⚠️'),r[4])))])
     text='\n'.join(lines)
     try:
         send_document(admin,data,f'safwa_trial_day_{day}.xlsx',text if len(text)<=1000 else f'📋 تقرير عملاء التجربة — {day}')
