@@ -559,8 +559,10 @@ def send_signals_report(admin,only=None):
     with Session() as db:
         q=select(Customer).order_by(Customer.created_at)
         if only:q=q.where(Customer.telegram_id==only)
+        old=set() if only else _old_trials(db)          # تجربتهم خلصت من أكتر من HIDE_OLD_TRIAL_DAYS يوم ← مش في التقرير
         for c in db.scalars(q).all():
             tid=c.telegram_id
+            if tid in old:continue
             rows=customer_signals(db,tid)
             cr=db.get(Credit,tid);mode=cr.mode if cr else 'none';ok=eligible(db,tid)
             state=('مشترك' if mode=='paid' and ok else 'في التجربة' if mode=='trial' and ok else
