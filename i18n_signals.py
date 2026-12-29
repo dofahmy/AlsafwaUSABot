@@ -287,10 +287,14 @@ RULES = [
 _COMPILED = [(re.compile(p), t) for p, t in RULES]
 
 
+# أكواد اللهجات العربية (ISO 639-3) — بتتعامل زي ar بالظبط
+AR_DIALECTS = ("ars", "arz", "acm", "afb", "apc", "ajp", "acw", "acq", "ayl", "aeb", "ary", "arq", "ayn")
+
+
 def lang_of(code):
     """كود لغة تيليجرام ← لغة الرسالة. None = عربي."""
     c = (code or "").split("-")[0].lower()
-    if c == "ar":
+    if c == "ar" or c in AR_DIALECTS:
         return None
     return c if c in LANGS else "en"          # لغة مش معروفة أو أي لغة تانية ← إنجليزي
 

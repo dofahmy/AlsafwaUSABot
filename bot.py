@@ -168,7 +168,10 @@ BOT_DESCRIPTION="""👑 الصفوة | توصيات لحظية على الأسه
 BOT_SHORT_DESCRIPTION="توصيات لحظية على الأسهم الأمريكية بأهداف ووقف خسارة واضح — جرّبها مجانًا حتى 5 توصيات ناجحة"   # يوزر حساب خدمة العملاء (اختياري)
 
 LANG_AR={'ar':'عربي','en':'إنجليزي','fr':'فرنساوي','de':'ألماني','es':'إسباني','tr':'تركي','fa':'فارسي',
-         'ru':'روسي','ur':'أردو','id':'إندونيسي','ms':'ملايو','it':'إيطالي','pt':'برتغالي','hi':'هندي'}
+         'ru':'روسي','ur':'أردو','id':'إندونيسي','ms':'ملايو','it':'إيطالي','pt':'برتغالي','hi':'هندي',
+         'ars':'عربي (سعودي)','arz':'عربي (مصري)','acm':'عربي (عراقي)','afb':'عربي (خليجي)','apc':'عربي (شامي)',
+         'ajp':'عربي (شامي جنوبي)','acw':'عربي (حجازي)','acq':'عربي (يمني تعزي-عدني)','ayl':'عربي (ليبي)',
+         'aeb':'عربي (تونسي)','ary':'عربي (مغربي)','arq':'عربي (جزائري)','ayn':'عربي (يمني صنعاني)'}
 _PROFILE_SEEN={}
 
 
@@ -675,9 +678,10 @@ def trial_day_report(admin,day=None,auto=False):
         tids=set(db.scalars(select(Delivery.telegram_id).join(Event,Event.id==Delivery.event_id)
                             .where(Event.kind=='open',Event.signal_id.in_(sids),Delivery.status=='sent')).all())
         cache={};rows=[];detail=[]
+        old=_old_trials(db)
         for tid in sorted(tids):
             cr=db.get(Credit,tid)
-            if not cr or cr.mode!='trial' or _paid_before(db,tid):continue
+            if tid in old or not cr or cr.mode!='trial' or _paid_before(db,tid):continue
             allrows=customer_signals(db,tid,cache)
             today=[r for r in allrows if r[1]==day]
             if not today:continue
@@ -1585,14 +1589,41 @@ def _label(db,c):
     return lab[:28]
 
 
-def _members(group):
+HIDE_OLD_TRIAL_DAYS=float(os.getenv('HIDE_OLD_TRIAL_DAYS','3'))   # اللي تجربتهم خلصت من أكتر من كده ما يظهروش في الإدارة والتقارير (0 = يظهروا)
+
+
+def _old_trials(db,grp=None):
+    """عملاء التجربة اللي تجربتهم خلصت من أكتر من HIDE_OLD_TRIAL_DAYS يوم وما اشتروش — بيتخفوا من شاشات الإدارة والتقارير.
+    وقت انتهاء التجربة = آخر عرض اشتراك بعد التجربة، وإلا آخر توصية ناجحة في التجربة."""
+    if HIDE_OLD_TRIAL_DAYS<=0:return set()
+    grp=grp if grp is not None else _all_groups(db)
+    exp={t for t,g in grp.items() if g=='expired'}
+    if not exp:return set()
+    trial={c.telegram_id for c in db.scalars(select(Credit).where(Credit.mode=='trial')).all()}&exp
+    bought=set(db.scalars(select(CreditLedger.telegram_id).where(CreditLedger.kind.in_(('purchase','admin','month','month_admin')))).all())
+    cand=trial-bought
+    if not cand:return set()
+    ended={}
+    for t,k,d in db.execute(select(CreditLedger.telegram_id,CreditLedger.kind,CreditLedger.created_at)
+                            .where(CreditLedger.kind.in_(('trial_offer','trial_win')))).all():
+        if t not in cand or not d:continue
+        d=_aw(d);cur=ended.get(t)
+        if k=='trial_offer':                      # العرض بيتبعت لحظة ما التجربة خلصت ← هو الأدق
+            if not cur or cur[0]!='o' or d>cur[1]:ended[t]=('o',d)
+        elif not cur or (cur[0]=='w' and d>cur[1]):ended[t]=('w',d)
+    lim=utcnow()-timedelta(days=HIDE_OLD_TRIAL_DAYS)
+    return {t for t,(_,d) in ended.items() if d<lim}
+
+
+def _members(group,include_old=False):
     with Session() as db:
         out=[]
         blocked=blocked_ids(db)
         grp=_all_groups(db)
+        old=set() if include_old else _old_trials(db,grp)
         infos={i.telegram_id:i for i in db.scalars(select(CustomerInfo)).all()}
         for c in db.scalars(select(Customer).order_by(Customer.created_at.desc())).all():
-            if c.telegram_id in ADMINS:continue
+            if c.telegram_id in ADMINS or c.telegram_id in old:continue
             g=grp.get(c.telegram_id,'new')
             if group not in ('all',g):continue
             ci=infos.get(c.telegram_id)
@@ -1605,8 +1636,9 @@ def _members(group):
 def admin_groups():
     with Session() as db:
         cnt={}
-        for tid,g in _all_groups(db).items():
-            if tid in ADMINS:continue
+        grp=_all_groups(db);old=_old_trials(db,grp)
+        for tid,g in grp.items():
+            if tid in ADMINS or tid in old:continue
             cnt[g]=cnt.get(g,0)+1
     total=sum(cnt.values())
     rows=[[{'text':f'👥 الكل ({total})','callback_data':'adm:list:all:0'}]]
@@ -1739,13 +1771,13 @@ def _search(q):
     out=[]
     with Session() as db:
         infos={i.telegram_id:i for i in db.scalars(select(CustomerInfo)).all()}
-        grp=None
+        grp=_all_groups(db);old=_old_trials(db,grp)
         for c in db.scalars(select(Customer)).all():
+            if c.telegram_id in old:continue
             ci=infos.get(c.telegram_id)
             hay=' '.join(str(x) for x in (c.telegram_id,c.username or '',ci.first_name if ci else '',ci.last_name if ci else '',
                                          ci.phone if ci else '') if x).lower()
             if q in hay or (len(qd)>=4 and qd in hay.replace(' ','')):
-                if grp is None:grp=_all_groups(db)
                 out.append((c.telegram_id,_label(db,c),grp.get(c.telegram_id,'new')))
             if len(out)>=20:break
     return out
@@ -1781,7 +1813,7 @@ def admin_input(uid,msg):
             send(uid,f'نتائج البحث ({len(res)}):',rows)
         return True
     if st['mode']=='bcast_wait':
-        n=len([m for m in _members(st['group']) if not m[3]])
+        n=len([m for m in _members(st['group'],include_old=True) if not m[3]])
         _ADMIN_STATE[uid]={'mode':'bcast_ready','group':st['group'],'msg':msg}
         send(uid,f'📣 هتتبعت الرسالة دي لـ {n} عميل ({GROUPS[st["group"]]}).\nمتأكدة؟',
              [[{'text':'✅ إرسال للكل','callback_data':'adm:bsend'},{'text':'❌ إلغاء','callback_data':'adm:cancel'}]])
@@ -1792,7 +1824,7 @@ def admin_input(uid,msg):
 def admin_broadcast(uid):
     st=_ADMIN_STATE.pop(uid,None)
     if not st or st.get('mode')!='bcast_ready':return 'لا توجد رسالة جاهزة للإرسال.'
-    targets=[m[0] for m in _members(st['group']) if not m[3]]
+    targets=[m[0] for m in _members(st['group'],include_old=True) if not m[3]]
     send(uid,f'⏳ جاري الإرسال إلى {len(targets)} عميل...')
     ok=fail=0
     for tid in targets:
@@ -1871,7 +1903,7 @@ def admin_callback(uid,data):
         rows.append([{'text':'⬅️ القائمة','callback_data':'adm:menu'}])
         return '📣 لمين الرسالة الجماعية؟',rows
     if a=='bg':
-        g=p[2];n=len([m for m in _members(g) if not m[3]])
+        g=p[2];n=len([m for m in _members(g,include_old=True) if not m[3]])
         _ADMIN_STATE[uid]={'mode':'bcast_wait','group':g}
         return (f'📣 اكتبي الرسالة لـ «{GROUPS[g]}» ({n} عميل).\n(ممكن تبعتي صورة أو ملف كمان)\nهيظهرلك تأكيد قبل الإرسال.',
                 [[{'text':'❌ إلغاء','callback_data':'adm:cancel'}]])
@@ -1918,7 +1950,9 @@ def _online_rows(minutes):
     since=utcnow()-timedelta(minutes=minutes)
     with Session() as db:
         out=[]
+        old=_old_trials(db)
         for r in db.scalars(select(LastSeen).where(LastSeen.seen_at>=since).order_by(LastSeen.seen_at.desc())).all():
+            if r.telegram_id in old:continue
             c=db.get(Customer,r.telegram_id);info=db.get(CustomerInfo,r.telegram_id);cr=db.get(Credit,r.telegram_id)
             ok=eligible(db,r.telegram_id);mode=cr.mode if cr else 'none'
             state=('مشترك' if mode=='paid' and ok else 'تجربة' if mode=='trial' and ok else
