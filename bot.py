@@ -404,27 +404,81 @@ def _monthly_ended(db,tid):
     return bool(m and m.until is not None)
 
 
+def trial_result_message(tid):
+    """رسالة نهاية التجربة: نتيجة توصيات العميل + زرار «طلب تمديد التجربة». (النص، الأزرار)"""
+    sm=''
+    try:sm=trial_summary(tid)
+    except Exception:LOG.exception('trial summary %s',tid)
+    if TRIAL_EXTEND_CONTACT:
+        return (TRIAL_END_HEAD+'\n\n'+(sm or '')+TRIAL_EXTEND_TEXT,
+                [[{'text':TRIAL_EXTEND_BTN,'url':trial_extend_url(tid,sm)}]]),sm
+    return None,sm
+
+
 def send_trial_offer(tid):
-    """عرض الاشتراك بعد انتهاء التجربة — مرة واحدة بس لكل عميل (علامة في سجل الرصيد)."""
+    """رسالة نهاية التجربة — مرة واحدة بس لكل عميل (علامة في سجل الرصيد)."""
     from common import _ledger
     with Session.begin() as db:
         again=db.scalar(select(CreditLedger.id).where(CreditLedger.telegram_id==tid,CreditLedger.kind=='trial_reopen'))
-        ref='trial_offer:2' if again else 'trial_offer'      # بعد التجربة الإضافية: العرض بيتبعت تاني مرة واحدة
+        ref='trial_offer:2' if again else 'trial_offer'      # بعد التجربة الإضافية: الرسالة بتتبعت تاني مرة واحدة
         if not _ledger(db,tid,ref,'trial_offer',0):return False
     try:
-        intro=TRIAL_END_TEXT;sm=''
-        try:
-            sm=trial_summary(tid)
-            if sm:intro=TRIAL_END_HEAD+'\n\n'+sm+TRIAL_END_TAIL
-        except Exception:LOG.exception('trial summary %s',tid)
-        if TRIAL_EXTEND_CONTACT:      # رسالة واحدة: نتيجة التجربة + زرار «طلب تمديد التجربة» (محادثة مع الإدارة ومعاها النتيجة جاهزة)
-            send(tid,TRIAL_END_HEAD+'\n\n'+(sm or '')+TRIAL_EXTEND_TEXT,
-                 [[{'text':TRIAL_EXTEND_BTN,'url':trial_extend_url(tid,sm)}]])
+        msg,sm=trial_result_message(tid)
+        if msg:
+            send(tid,*msg)
+            with Session.begin() as db:_ledger(db,tid,'trial_results','trial_results',0)   # علشان /trialresults ما يبعتهاش تاني
         else:
-            send_buy(tid,intro)
+            send_buy(tid,TRIAL_END_HEAD+'\n\n'+sm+TRIAL_END_TAIL if sm else TRIAL_END_TEXT)
         return True
     except Exception:
         LOG.warning('trial end offer to %s failed',tid);return False
+
+
+_TRRES_RUNNING=[False]
+
+
+def trial_results_targets(days=None):
+    """العملاء اللي تجربتهم خلصت (وما اشتروش) وما وصلتهمش رسالة النتيجة قبل كده. days = اللي خلصت في آخر كام يوم بس."""
+    with Session() as db:
+        ended=_trial_ended_map(db)
+        done=set(db.scalars(select(CreditLedger.telegram_id).where(CreditLedger.kind=='trial_results')).all())
+        blocked=blocked_ids(db)
+    lim=utcnow()-timedelta(days=days) if days else None
+    return sorted(t for t,d in ended.items() if t not in done and t not in blocked and t not in ADMINS and (lim is None or d>=lim))
+
+
+def trial_results_send_all(admin,days=None):
+    """بيبعت رسالة النتيجة لكل العملاء المختارين في الخلفية (بنفس حد سرعة الإرسال)، وبعدها تقرير للإدارة."""
+    from common import _ledger
+    if _TRRES_RUNNING[0]:send(admin,'⏳ الإرسال شغال بالفعل، استني لما يخلص.');return
+    ids=trial_results_targets(days)
+    def run():
+        _TRRES_RUNNING[0]=True;sent=fail=empty=blocked=0
+        try:
+            for tid in ids:
+                try:
+                    msg,_=trial_result_message(tid)
+                    if not msg or 'نتيجتها:' not in msg[0]:
+                        empty+=1                    # مالوش توصيات ← ما يتبعتلوش، وما يتعدّش تاني
+                        with Session.begin() as db:_ledger(db,tid,'trial_results','trial_results',0)
+                        continue
+                    _RATE.wait()
+                    send(tid,*msg)
+                    with Session.begin() as db:_ledger(db,tid,'trial_results','trial_results',0)
+                    sent+=1
+                except Exception as e:
+                    if any(m in str(e) for m in BLOCK_MARKS):
+                        blocked+=1
+                        try:mark_blocked(tid)
+                        except Exception:pass
+                    else:
+                        fail+=1;LOG.warning('trial results to %s failed: %s',tid,str(e)[:120])
+        finally:
+            _TRRES_RUNNING[0]=False
+        send(admin,f'✅ خلص إرسال رسالة نتيجة التجربة\n📨 اتبعتت: {sent}\n🚫 حاظرين البوت: {blocked}\n⚠️ فشل: {fail}\n➖ مالهمش توصيات: {empty}')
+    import threading
+    threading.Thread(target=run,daemon=True,name='trial-results').start()
+    send(admin,f'⏳ بدأ الإرسال لـ {len(ids)} عميل. هيوصلك تقرير لما يخلص.')
 
 
 def trial_extend_url(tid,summary=''):
@@ -1657,17 +1711,16 @@ def _label(db,c):
 HIDE_OLD_TRIAL_DAYS=float(os.getenv('HIDE_OLD_TRIAL_DAYS','3'))   # اللي تجربتهم خلصت من أكتر من كده ما يظهروش في الإدارة والتقارير (0 = يظهروا)
 
 
-def _old_trials(db,grp=None):
-    """عملاء التجربة اللي تجربتهم خلصت من أكتر من HIDE_OLD_TRIAL_DAYS يوم وما اشتروش — بيتخفوا من شاشات الإدارة والتقارير.
-    وقت انتهاء التجربة = آخر عرض اشتراك بعد التجربة، وإلا آخر توصية ناجحة في التجربة."""
-    if HIDE_OLD_TRIAL_DAYS<=0:return set()
+def _trial_ended_map(db,grp=None):
+    """{tid: وقت انتهاء التجربة} لعملاء التجربة اللي تجربتهم خلصت وما اشتروش.
+    وقت الانتهاء = آخر عرض/رسالة نهاية التجربة، وإلا آخر توصية ناجحة في التجربة."""
     grp=grp if grp is not None else _all_groups(db)
     exp={t for t,g in grp.items() if g=='expired'}
-    if not exp:return set()
+    if not exp:return {}
     trial={c.telegram_id for c in db.scalars(select(Credit).where(Credit.mode=='trial')).all()}&exp
     bought=set(db.scalars(select(CreditLedger.telegram_id).where(CreditLedger.kind.in_(('purchase','admin','month','month_admin')))).all())
     cand=trial-bought
-    if not cand:return set()
+    if not cand:return {}
     ended={}
     for t,k,d in db.execute(select(CreditLedger.telegram_id,CreditLedger.kind,CreditLedger.created_at)
                             .where(CreditLedger.kind.in_(('trial_offer','trial_win')))).all():
@@ -1676,8 +1729,14 @@ def _old_trials(db,grp=None):
         if k=='trial_offer':                      # العرض بيتبعت لحظة ما التجربة خلصت ← هو الأدق
             if not cur or cur[0]!='o' or d>cur[1]:ended[t]=('o',d)
         elif not cur or (cur[0]=='w' and d>cur[1]):ended[t]=('w',d)
+    return {t:d for t,(_,d) in ended.items()}
+
+
+def _old_trials(db,grp=None):
+    """عملاء التجربة اللي تجربتهم خلصت من أكتر من HIDE_OLD_TRIAL_DAYS يوم وما اشتروش — بيتخفوا من شاشات الإدارة والتقارير."""
+    if HIDE_OLD_TRIAL_DAYS<=0:return set()
     lim=utcnow()-timedelta(days=HIDE_OLD_TRIAL_DAYS)
-    return {t for t,(_,d) in ended.items() if d<lim}
+    return {t for t,d in _trial_ended_map(db,grp).items() if d<lim}
 
 
 def _members(group,include_old=False):
@@ -1927,6 +1986,7 @@ ADMIN_HELP=('📖 أوامر الإدارة (كلها موجودة كأزرار 
             '/add ID عدد — إضافة توصيات للرصيد\n'
             '/set ID عدد — تحديد الرصيد (0 = إيقاف كل الاشتراك)\n'
             '/sub رقم_الطلب عدد — تفعيل طلب اشتراك بعدد توصيات\n'
+            '/trialresults [أيام] — رسالة نتيجة التجربة + زرار التمديد لكل اللي تجربتهم خلصت (مرة لكل عميل)\n'
             '/reset ID — حذف العميل بالكامل\n'
             '/purge_replay — حذف رسائل الإعادات القديمة')
 
@@ -1947,6 +2007,9 @@ def admin_callback(uid,data):
         if len(p)>2:return online_details(ONLINE_MIN if p[2]=='d' else 60)
         return online_text()
     if a=='newtrials':send(uid,new_trials_text());return None
+    if a=='trres':
+        d=int(p[2]) if len(p)>2 and p[2].isdigit() else 0
+        trial_results_send_all(uid,d or None);return None
     if a=='trialday':
         send(uid,'⏳ بيجهّز التقرير...');trial_day_report(uid);return None
     if a=='sigrep':
@@ -2211,6 +2274,16 @@ def process(update):
             p=text.split()
             d=p[1] if len(p)>1 and re.fullmatch(r'\d{4}-\d{2}-\d{2}',p[1]) else None
             send(uid,new_trials_text(d));return
+        if uid in ADMINS and cmd=='/trialresults':
+            p=text.split()[1:]
+            days=int(p[0]) if p and p[0].isdigit() else None
+            n=len(trial_results_targets(days))
+            if not n:send(uid,'مفيش عملاء محتاجين رسالة النتيجة'+(f' (اللي تجربتهم خلصت في آخر {days} يوم).' if days else '.'));return
+            send(uid,f'📨 رسالة نتيجة التجربة + زرار التمديد هتتبعت لـ {n} عميل'
+                     +(f' (تجربتهم خلصت في آخر {days} يوم)' if days else ' (كل اللي تجربتهم خلصت وما اشتروش)')
+                     +'.\nكل عميل بياخدها مرة واحدة بس. أكمّل؟',
+                 [[{'text':'✅ ابعت','callback_data':f'adm:trres:{days or 0}'},{'text':'❌ إلغاء','callback_data':'adm:cancel'}]])
+            return
         if uid in ADMINS and cmd in ('/volatility','/vol'):
             p=text.split()[1:]
             lv=next((x for x in p if x in VOL_LEVELS),None)
