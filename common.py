@@ -1,4 +1,4 @@
-import os
+import os, re
 from datetime import datetime, timedelta, timezone
 from sqlalchemy import func, Float, create_engine, Column, Integer, BigInteger, String, DateTime, Text, Boolean, UniqueConstraint, select
 from sqlalchemy.orm import declarative_base, sessionmaker
@@ -301,6 +301,20 @@ def trial_rotation_skip(db):
     if TRIAL_GROUPS<=1:return None
     n=db.scalar(select(func.count(Event.id)).where(Event.kind=='open')) or 0     # التوصية الجديدة نفسها متسجّلة قبل النداء
     return (n-1+TRIAL_GROUPS-1)%TRIAL_GROUPS
+
+
+TRIAL_ALL_MEDIUM_SUB1=os.getenv('TRIAL_ALL_MEDIUM_SUB1','1')!='0'   # توصية سعرها تحت 1$ في يوم تذبذب «متوسط» ← لكل مجموعات التجربة
+
+
+def rotation_exempt(payload):
+    """التوصية دي تروح لكل مجموعات التجربة (من غير تناوب)؟
+    القاعدة: مستوى التذبذب (أو المخاطرة في الصيغة القديمة) «متوسط» + سعر الشراء أقل من 1$.
+    (على السنة كلها: الأسهم تحت الدولار في الأيام المتوسطة متوسطها +6.8٪ مقابل +1.2٪ للي بين 1 و3$، وثابت في نصّين السنة.)"""
+    if not TRIAL_ALL_MEDIUM_SUB1 or not payload:return False
+    if not re.search(r'مستوى (?:التذبذب|المخاطرة): متوسط',payload):return False
+    m=re.search(r'سعر الشراء[^\d\n]{0,12}(\d+(?:\.\d+)?)',payload)
+    try:return bool(m) and float(m.group(1))<1
+    except ValueError:return False
 
 
 def release_trial_hold(db, tid):

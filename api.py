@@ -5,7 +5,7 @@ import os, re, json, hmac, hashlib, base64, time, logging
 from fastapi import FastAPI, Header, HTTPException, Request as HTTPRequest
 from pydantic import BaseModel, Field
 from sqlalchemy import select
-from common import Session, Customer, Event, Delivery, Payment, PremarketPost, queue_recent_closed, grant, active, utcnow, eligible, apply_signal_event, add_credits, PACKAGE_SIZE, grant_month, grant_days, trial_group, is_trial_only, trial_rotation_skip
+from common import Session, Customer, Event, Delivery, Payment, PremarketPost, queue_recent_closed, grant, active, utcnow, eligible, apply_signal_event, add_credits, PACKAGE_SIZE, grant_month, grant_days, trial_group, is_trial_only, trial_rotation_skip, rotation_exempt
 from telegram_api import send
 
 app=FastAPI(title='Rajih Customer API',docs_url=None,redoc_url=None)
@@ -37,6 +37,8 @@ def create_event(event:Incoming,x_bridge_key:str|None=Header(None)):
             ids=[c.telegram_id for c in db.scalars(select(Customer)).all() if eligible(db,c.telegram_id)]
             # عملاء التجربة: مجموعات بالتناوب — كل توصية بتروح لكل المجموعات ما عدا واحدة، بالدور (المشتركين بياخدوا الكل)
             skip=trial_rotation_skip(db)
+            if skip is not None and rotation_exempt(event.message):
+                skip=None               # سهم تحت 1$ في يوم تذبذب متوسط ← لكل مجموعات التجربة
             if skip is not None:
                 ids=[t for t in ids if not (trial_group(t)==skip and is_trial_only(db,t))]
         else:
