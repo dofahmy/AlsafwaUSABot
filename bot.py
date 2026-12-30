@@ -62,7 +62,7 @@ WHOP_MONTHLY_PLAN_ID=(os.getenv('WHOP_MONTHLY_PLAN_ID') or ((re.search(r'plan_[A
 WHOP_WEEK_CHECKOUT_URL=(os.getenv('WHOP_WEEK_CHECKOUT_URL') or '').strip()
 WHOP_WEEK_PLAN_ID=(os.getenv('WHOP_WEEK_PLAN_ID') or ((re.search(r'plan_[A-Za-z0-9]+',WHOP_WEEK_CHECKOUT_URL) or re.search(r'[^/?#]+$',WHOP_WEEK_CHECKOUT_URL.split('?')[0].rstrip('/'))).group(0) if WHOP_WEEK_CHECKOUT_URL else '')).strip()
 WEEK_PRICE=(os.getenv('WEEK_PRICE') or '9').strip()
-AUTO_WEEK_OFFER=os.getenv('AUTO_WEEK_OFFER','1')!='0'   # عرض تمديد الأسبوع يتبعت تلقائي مع نهاية التجربة (0 = يدوي بـ /weekoffer بس)
+AUTO_WEEK_OFFER=os.getenv('AUTO_WEEK_OFFER','0')=='1'   # 1 = عرض الأسبوع بالفلوس يتبعت تلقائي مع نهاية التجربة (الافتراضي: يدوي بـ /weekoffer بس)
 MONTHLY_PRICE=os.getenv('MONTHLY_PRICE','').strip()
 
 
@@ -96,6 +96,10 @@ TRIAL_END_MSG=os.getenv('TRIAL_END_MSG','1')!='0'      # لما التجربة �
 TRIAL_END_HEAD='🎉 انتهت تجربتك المجانية في بوت الصفوة.'
 TRIAL_END_TAIL='شكرًا لتجربتك معنا! للاستمرار في استلام التوصيات فور صدورها، اشترك الآن:\n\n'
 TRIAL_END_TEXT=TRIAL_END_HEAD+'\n'+TRIAL_END_TAIL
+TRIAL_EXTEND_CONTACT=(os.getenv('TRIAL_EXTEND_CONTACT') or 'Noctis_xX').strip().lstrip('@')   # فاضي/0 = من غير زرار التمديد
+if TRIAL_EXTEND_CONTACT=='0':TRIAL_EXTEND_CONTACT=''
+TRIAL_EXTEND_TEXT='🎁 هل تريد تمديد تجربتك المجانية؟ اضغط على الزر أدناه للتواصل معنا مباشرة.'
+TRIAL_EXTEND_BTN='💬 طلب تمديد التجربة'
 TRIAL_REOPEN_TEXT=('🎁 هدية من بوت الصفوة: لاحظنا أن نتائج التوصيات خلال تجربتك المجانية لم تكن بالمستوى الذي نطمح إليه، '
                    'لذلك أعدنا فتح تجربتك المجانية.\n'
                    'ستصلك التوصيات الجديدة هنا فور صدورها حتى يصل إجمالي عائد توصياتك إلى {n}%.')   # السعر بعد الخصم زي ما هو على Whop؛ لو موجود السعر القديم بيتشطب   # قيمة الخصم زي ما هي على Whop (مثلاً 83%)؛ اختياري
@@ -408,14 +412,30 @@ def send_trial_offer(tid):
         ref='trial_offer:2' if again else 'trial_offer'      # بعد التجربة الإضافية: العرض بيتبعت تاني مرة واحدة
         if not _ledger(db,tid,ref,'trial_offer',0):return False
     try:
-        intro=TRIAL_END_TEXT
+        intro=TRIAL_END_TEXT;sm=''
         try:
             sm=trial_summary(tid)
             if sm:intro=TRIAL_END_HEAD+'\n\n'+sm+TRIAL_END_TAIL
         except Exception:LOG.exception('trial summary %s',tid)
-        send_buy(tid,intro);return True
+        if TRIAL_EXTEND_CONTACT:      # رسالة واحدة: نتيجة التجربة + زرار «طلب تمديد التجربة» (محادثة مع الإدارة ومعاها النتيجة جاهزة)
+            send(tid,TRIAL_END_HEAD+'\n\n'+(sm or '')+TRIAL_EXTEND_TEXT,
+                 [[{'text':TRIAL_EXTEND_BTN,'url':trial_extend_url(tid,sm)}]])
+        else:
+            send_buy(tid,intro)
+        return True
     except Exception:
         LOG.warning('trial end offer to %s failed',tid);return False
+
+
+def trial_extend_url(tid,summary=''):
+    """لينك محادثة الإدارة ومعاه رسالة جاهزة في خانة الكتابة (t.me/<user>?text=): طلب التمديد + الـ ID + نتيجة التجربة."""
+    from urllib.parse import quote
+    with Session() as db:
+        c=db.get(Customer,tid)
+    who=f'@{c.username}' if c and c.username else ''
+    draft=f'مرحبًا، أرغب في تمديد تجربتي المجانية في بوت الصفوة.\nID: {tid}'+(f' ({who})' if who else '')
+    if summary:draft+='\n\n'+summary.strip().replace('التي وصلتك','التي وصلتني')
+    return f'https://t.me/{TRIAL_EXTEND_CONTACT}?text='+quote(draft[:900])
 
 
 def week_offer_status(tid):
@@ -631,27 +651,31 @@ def send_signals_report(admin,only=None):
     except Exception:LOG.exception('signals report failed');send(admin,'التقرير ما اتبعتش، جرّبي تاني.')
 
 
+AR_MONTHS=('يناير','فبراير','مارس','أبريل','مايو','يونيو','يوليو','أغسطس','سبتمبر','أكتوبر','نوفمبر','ديسمبر')
+
+
 def trial_summary(tid):
-    """حصاد التجربة المجانية للعميل: توصياته ونتايجها والعائد (بنفس شكل «نتائج توصياتك»)."""
+    """حصاد التجربة المجانية للعميل: عدد التوصيات ونتايجها، إجمالي العائد ومتوسطه، ونتيجة كل يوم."""
     with Session() as db:
         rows=[r for r in customer_signals(db,tid) if r[5] not in ('cancelled',)]
     if not rows:return ''
     w,l,rets=_sig_totals(rows)
-    syms=[r[2] for r in rows];lines=[]
-    for sid,day,sym,tm,entry,k,pct in rows[-30:]:
-        name=f'{sym} {tm}' if syms.count(sym)>1 else sym
-        p=f' ({pct:+.1f}%)' if pct is not None else ''
-        if k=='target4':lines.append(f'✅ {name} — الهدف الرابع{p}')
-        elif k=='target3':lines.append(f'✅ {name} — الهدف الثالث{p}')
-        elif k=='target2':lines.append(f'✅ {name} — الهدف الثاني{p}')
-        elif k in ('target1','breakeven','rest_closed'):lines.append(f'✅ {name} — الهدف الأول{p}')
-        elif k=='stop':lines.append(f'❌ {name} — وقف خسارة{p}')
-        elif k=='eod':lines.append(f'🔔 {name} — تم إغلاقها نهاية اليوم دون هدف أو وقف{p}')
-        elif k=='exit_entry':lines.append(f'↩️ {name} — أُغلقت على سعر الشراء بعد تعديل التوصية (0.0%)')
-        else:lines.append(f'⏳ {name} — لم تصل إلى هدف أو وقف بعد')
-    out='📊 حصاد تجربتك معنا:\n'+'\n'.join(lines)+'\n\n'
-    if w+l:out+=f'نسبة النجاح: {w/(w+l):.0%} ({w} من {w+l})\n'
-    if rets:out+=f'إجمالي العائد: {sum(rets):+.1f}%\n'
+    eod=sum(1 for r in rows if r[5] in ('eod','exit_entry','halted'))
+    op=sum(1 for r in rows if r[5] in ('open','activated'))
+    n=len(rows)
+    out='📊 التوصيات التي وصلتك خلال التجربة، وهذه نتيجتها:\n'
+    out+=f'• {n} توصية: {w} حققت أهدافها، و{l} ضربت وقف الخسارة، و{eod} أُغلقت نهاية اليوم'+(f'، و{op} ما زالت مفتوحة' if op else '')+'.\n'
+    if rets:
+        out+=f'• إجمالي العائد {sum(rets):+.1f}%، أي بمتوسط {sum(rets)/len(rets):+.1f}% للتوصية.\n'
+    days={}
+    for r in rows:
+        if r[6] is not None and r[5] not in ('open','activated','halted'):days[r[1]]=days.get(r[1],0.0)+r[6]
+    if days:
+        ds=sorted(days)[-10:]
+        out+=('• كل الأيام كانت رابحة:\n' if all(days[d]>0 for d in days) else '• نتيجة كل يوم:\n')
+        for d in ds:
+            y,m,dd=d.split('-')
+            out+=f'   - {int(dd)} {AR_MONTHS[int(m)-1]}: {days[d]:+.1f}%\n'
     return out+'\n'
 
 
@@ -893,7 +917,7 @@ def check_expiries():
             elif not AUTO_WEEK_OFFER:wtxt='❌ ما اتبعتش (الإرسال التلقائي مقفول)'
             elif not WHOP_WEEK_PLAN_ID:wtxt='❌ ما اتبعتش (لينك خطة الأسبوع مش متحط)'
             else:wtxt='❌ الإرسال فشل (غالبًا العميل حاظر البوت)'
-            sent_note=('\n📨 عرض الاشتراك: '+('—' if so is None else '✅' if so else '❌')+'\n📨 عرض التمديد: '+wtxt)
+            sent_note=('\n📨 رسالة نهاية التجربة: '+('—' if so is None else '✅' if so else '❌')+'\n📨 عرض التمديد: '+wtxt)
         if paid:
             msg=('انتهى اشتراكك الشهري. يسعدنا استمرارك معنا؛ اضغط «اشترك الآن» لتجديد الاشتراك.' if monthly else
                  ('انتهى رصيدك من التوصيات. يسعدنا استمرارك معنا؛ اضغط «اشترك الآن» لإضافة باقة جديدة.' if SHOW_PACKAGE else
