@@ -1806,19 +1806,25 @@ def _deliver_admin_msg(target,msg):
         call('copyMessage',{'chat_id':target,'from_chat_id':msg['chat']['id'],'message_id':msg['message_id']})
 
 
+def _norm_ar(t):
+    """للبحث بس: يشيل التطويل والتشكيل والمسافات ويوحّد أ/إ/آ←ا و ى←ي و ة←ه."""
+    t=re.sub(r'[\u0640\u064B-\u065F\u0670\s]','',(t or '').lower())
+    return t.translate(str.maketrans({'أ':'ا','إ':'ا','آ':'ا','ى':'ي','ة':'ه'}))
+
+
 def _search(q):
     q=q.strip().lstrip('@').lower()
     qd=''.join(ch for ch in q if ch.isdigit())
+    qn=_norm_ar(q)
     out=[]
     with Session() as db:
         infos={i.telegram_id:i for i in db.scalars(select(CustomerInfo)).all()}
-        grp=_all_groups(db);old=_old_trials(db,grp)
+        grp=_all_groups(db)             # البحث عن عميل بعينه بيلاقي كمان اللي تجربتهم خلصت من زمان (مخفيين من القوايم بس)
         for c in db.scalars(select(Customer)).all():
-            if c.telegram_id in old:continue
             ci=infos.get(c.telegram_id)
             hay=' '.join(str(x) for x in (c.telegram_id,c.username or '',ci.first_name if ci else '',ci.last_name if ci else '',
                                          ci.phone if ci else '') if x).lower()
-            if q in hay or (len(qd)>=4 and qd in hay.replace(' ','')):
+            if q in hay or (qn and qn in _norm_ar(hay)) or (len(qd)>=4 and qd in hay.replace(' ','')):
                 out.append((c.telegram_id,_label(db,c),grp.get(c.telegram_id,'new')))
             if len(out)>=20:break
     return out
