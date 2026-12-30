@@ -554,6 +554,56 @@ def customer_signals(db,tid,cache=None):
     return out
 
 
+# كود الدولة في أول رقم الموبايل ← الدولة (الأطول الأول)
+PHONE_CC={'966':'السعودية','20':'مصر','971':'الإمارات','965':'الكويت','974':'قطر','973':'البحرين','968':'عُمان',
+          '962':'الأردن','964':'العراق','963':'سوريا','961':'لبنان','970':'فلسطين','972':'فلسطين/إسرائيل','967':'اليمن',
+          '212':'المغرب','213':'الجزائر','216':'تونس','218':'ليبيا','249':'السودان','222':'موريتانيا','252':'الصومال','253':'جيبوتي',
+          '90':'تركيا','98':'إيران','92':'باكستان','91':'الهند','93':'أفغانستان','880':'بنغلاديش','62':'إندونيسيا','60':'ماليزيا',
+          '1':'أمريكا/كندا','44':'بريطانيا','49':'ألمانيا','33':'فرنسا','34':'إسبانيا','39':'إيطاليا','31':'هولندا','32':'بلجيكا',
+          '46':'السويد','47':'النرويج','45':'الدنمارك','41':'سويسرا','43':'النمسا','7':'روسيا/كازاخستان','380':'أوكرانيا',
+          '86':'الصين','81':'اليابان','82':'كوريا','234':'نيجيريا','254':'كينيا','27':'جنوب أفريقيا','55':'البرازيل','52':'المكسيك',
+          '61':'أستراليا','994':'أذربيجان','998':'أوزبكستان','992':'طاجيكستان','996':'قيرغيزستان','993':'تركمانستان'}
+
+
+def phone_country(phone):
+    d=''.join(ch for ch in str(phone or '') if ch.isdigit()).lstrip('0')
+    if not d:return None
+    for n in (3,2,1):
+        if d[:n] in PHONE_CC:return PHONE_CC[d[:n]]
+    return 'أخرى'
+
+
+def countries_report(admin):
+    """عدد العملاء من كل دولة (من رقم الموبايل اللي اتسجل)، مقسّمين حسب الحالة، ونسبة اللي اشتروا."""
+    with Session() as db:
+        grp=_all_groups(db)
+        ph={}
+        for t,p_ in db.execute(select(TrialPhone.telegram_id,TrialPhone.phone)).all():ph.setdefault(t,p_)
+        for i in db.scalars(select(CustomerInfo).where(CustomerInfo.phone.isnot(None))).all():
+            if i.phone:ph.setdefault(i.telegram_id,i.phone)
+        bought=set(db.scalars(select(CreditLedger.telegram_id).where(CreditLedger.kind.in_(('purchase','admin','month','month_admin')))).all())
+    st={}
+    for tid,g in grp.items():
+        if tid in ADMINS:continue
+        c=phone_country(ph.get(tid)) or 'مش معروف (مفيش رقم)'
+        r=st.setdefault(c,{'all':0,'paid':0,'trial':0,'expired':0,'new':0,'bought':0})
+        r['all']+=1;r[g]=r.get(g,0)+1
+        if tid in bought:r['bought']+=1
+    rows=sorted(st.items(),key=lambda kv:(kv[0].startswith('مش معروف'),-kv[1]['all']))
+    known=sum(v['all'] for k,v in st.items() if not k.startswith('مش معروف'))
+    lines=[f'🌍 العملاء حسب الدولة (من رقم الموبايل) — معروف {known} من {sum(v["all"] for v in st.values())}','']
+    for k,v in rows[:25]:
+        pr=f' | اشتروا {v["bought"]} ({v["bought"]/v["all"]:.0%})' if v['bought'] else ''
+        lines.append(f'{k}: {v["all"]} — 💳 {v["paid"]} | 🎁 {v["trial"]} | ⛔ {v["expired"]}'+(f' | 🆕 {v["new"]}' if v['new'] else '')+pr)
+    lines.append('\n💳 مشتركين حاليين | 🎁 في التجربة | ⛔ تجربتهم/اشتراكهم خلص | 🆕 لسه ما بدأوش')
+    data=_xlsx([('الدول',[['الدولة','الكل','مشتركين حاليين','في التجربة','خلصت','لسه ما بدأوش','اشتروا قبل كده','نسبة الشراء %']]+
+                [[k,v['all'],v['paid'],v['trial'],v['expired'],v['new'],v['bought'],round(v['bought']/v['all']*100,1)] for k,v in rows])])
+    txt='\n'.join(lines)
+    try:send_document(admin,data,'safwa_countries.xlsx',txt if len(txt)<=1000 else lines[0])
+    except Exception:LOG.exception('countries xlsx failed')
+    if len(txt)>1000:send(admin,txt[:4000])
+
+
 VOL_LEVELS=('منخفض','متوسط','مرتفع')
 
 
@@ -1986,6 +2036,7 @@ ADMIN_HELP=('📖 أوامر الإدارة (كلها موجودة كأزرار 
             '/add ID عدد — إضافة توصيات للرصيد\n'
             '/set ID عدد — تحديد الرصيد (0 = إيقاف كل الاشتراك)\n'
             '/sub رقم_الطلب عدد — تفعيل طلب اشتراك بعدد توصيات\n'
+            '/countries — العملاء حسب الدولة (من رقم الموبايل) + ملف إكسيل\n'
             '/trialresults [أيام] — رسالة نتيجة التجربة + زرار التمديد لكل اللي تجربتهم خلصت (مرة لكل عميل)\n'
             '/reset ID — حذف العميل بالكامل\n'
             '/purge_replay — حذف رسائل الإعادات القديمة')
@@ -2274,6 +2325,8 @@ def process(update):
             p=text.split()
             d=p[1] if len(p)>1 and re.fullmatch(r'\d{4}-\d{2}-\d{2}',p[1]) else None
             send(uid,new_trials_text(d));return
+        if uid in ADMINS and cmd=='/countries':
+            countries_report(uid);return
         if uid in ADMINS and cmd=='/trialresults':
             p=text.split()[1:]
             days=int(p[0]) if p and p[0].isdigit() else None
