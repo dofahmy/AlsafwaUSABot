@@ -480,6 +480,45 @@ def customer_signals(db,tid,cache=None):
     return out
 
 
+VOL_LEVELS=('منخفض','متوسط','مرتفع')
+
+
+def volatility_report(admin,level=None,since=None):
+    """كل التوصيات حسب «مستوى التذبذب» (أو «مستوى المخاطرة» في التوصيات القديمة) اللي اتكتب فيها، ونتيجة كل واحدة."""
+    from common import is_replay
+    rows=[];by={k:[] for k in VOL_LEVELS+('مش مكتوب',)}
+    with Session() as db:
+        for e in db.scalars(select(Event).where(Event.kind=='open').order_by(Event.id)).all():
+            sid=e.signal_id or ''
+            if not sid or is_replay(e.payload):continue
+            parts=sid.split(':')
+            if len(parts)<4 or (since and parts[0]<since):continue
+            m=re.search(r'مستوى (?:التذبذب|المخاطرة): (منخفض|متوسط|مرتفع)',e.payload or '')
+            lv=m.group(1) if m else 'مش مكتوب'
+            _,last,pct=_status(db,sid)
+            k=last.kind if last else 'open'
+            me=re.search(r'سعر الشراء[^\d\n]{0,12}([\d]+(?:\.[\d]+)?)',e.payload or '')
+            r=(sid,parts[0],parts[1],':'.join(parts[2:4]),float(me.group(1)) if me else None,k,pct)
+            by[lv].append(r)
+            rows.append([parts[0],parts[1],':'.join(parts[2:4]),r[4] or '',lv,RES_AR.get(k,k),round(pct,2) if pct is not None else ''])
+    def line(name,rs):
+        w,l,rets=_sig_totals(rs)
+        op=sum(1 for r in rs if r[5] in ('open','activated'))
+        days=len({r[1] for r in rs})
+        return (f'{name}: {len(rs)} توصية في {days} يوم | ✅ {w} ❌ {l}'+(f' | مفتوحة {op}' if op else '')
+                +(f' | نجاح {round(w/(w+l)*100)}%' if w+l else '')+(f' | متوسط {sum(rets)/len(rets):+.2f}% | إجمالي {sum(rets):+.1f}%' if rets else ''))
+    show=[level] if level else [k for k in by if by[k]]
+    head=['📊 التوصيات حسب مستوى التذبذب'+(f' (من {since})' if since else '')]
+    head+=[line(k,by[k]) for k in show if by.get(k)]
+    if level and not by.get(level):head.append(f'مفيش توصيات مستوى التذبذب فيها «{level}».')
+    sel=[r for r in rows if not level or r[4]==level]
+    if not sel:send(admin,'\n'.join(head));return
+    data=_xlsx([('التوصيات',[['اليوم','السهم','الوقت (نيويورك)','سعر الشراء','مستوى التذبذب','النتيجة','العائد %']]+sel)])
+    cap='\n'.join(head)
+    try:send_document(admin,data,f'safwa_volatility_{level or "all"}.xlsx',cap if len(cap)<=1000 else head[0])
+    except Exception:LOG.exception('volatility report failed');send(admin,cap)
+
+
 _HOLD_CHECK=[0.0]
 
 
@@ -2142,6 +2181,11 @@ def process(update):
             p=text.split()
             d=p[1] if len(p)>1 and re.fullmatch(r'\d{4}-\d{2}-\d{2}',p[1]) else None
             send(uid,new_trials_text(d));return
+        if uid in ADMINS and cmd in ('/volatility','/vol'):
+            p=text.split()[1:]
+            lv=next((x for x in p if x in VOL_LEVELS),None)
+            d=next((x for x in p if re.fullmatch(r'\d{4}-\d{2}-\d{2}',x)),None)
+            send(uid,'⏳ بيجهّز التقرير...');volatility_report(uid,lv,d);return
         if uid in ADMINS and cmd=='/trialday':
             p=text.split()
             d=p[1] if len(p)>1 and re.fullmatch(r'\d{4}-\d{2}-\d{2}',p[1]) else None
