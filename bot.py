@@ -643,6 +643,72 @@ def volatility_report(admin,level=None,since=None):
     except Exception:LOG.exception('volatility report failed');send(admin,cap)
 
 
+DAY_ICON={'target4':'🏆','target3':'🎯🎯🎯','target2':'🎯🎯','target1':'🎯','breakeven':'🔒','rest_closed':'🎯','stop':'⛔',
+          'eod':'🔔','exit_entry':'↩️','cancelled':'🚫','halted':'⏸️','open':'⏳','activated':'🟢'}
+
+
+def _last_signal_day(db,before=None):
+    """آخر يوم فيه توصيات من الماسح الحي (قبل يوم معيّن لو اتحدد)."""
+    for e in db.scalars(select(Event).where(Event.kind=='open').order_by(Event.id.desc()).limit(400)).all():
+        sid=e.signal_id or ''
+        if not sid or ':' not in sid:continue
+        from common import is_replay
+        if is_replay(e.payload):continue
+        d=sid.split(':')[0]
+        if not before or d<before:return d
+    return None
+
+
+def day_summary(day=None):
+    """ملخص توصيات يوم (افتراضي النهارده بتوقيت نيويورك): كل توصية وحالتها دلوقتي + الأداء لحد دلوقتي."""
+    from common import is_replay
+    today=datetime.now(NY).strftime('%Y-%m-%d')
+    with Session() as db:
+        if not day:day=today
+        evs=[e for e in db.scalars(select(Event).where(Event.kind=='open',Event.signal_id.like(f'{day}:%')).order_by(Event.id)).all()
+             if not is_replay(e.payload)]
+        note=''
+        if not evs and day==today:
+            last=_last_signal_day(db)
+            if last:
+                note=f'مفيش توصيات النهارده ({today}) لحد دلوقتي — ده ملخص آخر يوم:\n';day=last
+                evs=[e for e in db.scalars(select(Event).where(Event.kind=='open',Event.signal_id.like(f'{day}:%')).order_by(Event.id)).all()
+                     if not is_replay(e.payload)]
+        rows=[];lv=None
+        for e in evs:
+            sid=e.signal_id;parts=sid.split(':')
+            if len(parts)<4:continue
+            m=re.search(r'مستوى (?:التذبذب|المخاطرة): (منخفض|متوسط|مرتفع)',e.payload or '')
+            if m and not lv:lv=m.group(1)
+            me=re.search(r'سعر الشراء[^\d\n]{0,12}([\d]+(?:\.[\d]+)?)',e.payload or '')
+            _,last,pct=_status(db,sid)
+            k=last.kind if last else 'open'
+            rows.append((sid,day,parts[1],':'.join(parts[2:4]),me.group(1) if me else '',k,pct))
+    kb=[[{'text':'🔄 تحديث','callback_data':f'adm:today:{day}' if day!=today else 'adm:today'},
+         {'text':'📅 اليوم اللي قبله','callback_data':f'adm:today:prev:{day}'}],
+        [{'text':'🏠 القائمة','callback_data':'adm:menu'}]]
+    head=f'📈 ملخص توصيات {day}'+(' (النهارده)' if day==today else '')+(f' — التذبذب {lv}' if lv else '')
+    if not rows:return note+head+'\n\nمفيش توصيات في اليوم ده.',kb
+    lines=[]
+    for sid,_,sym,tm,entry,k,pct in sorted(rows,key=lambda r:r[3]):
+        st='مستنية التفعيل' if k=='open' else 'اتفعّلت ولسه مفتوحة' if k=='activated' else RES_AR.get(k,k)
+        if k=='target1':st+=' — والباقي لسه مفتوح'
+        lines.append(f"{DAY_ICON.get(k,'•')} {tm} {sym} ({entry}) — {st}"+(f' {pct:+.1f}%' if pct is not None else ''))
+    w,l,rets=_sig_totals(rows)
+    eod=sum(1 for r in rows if r[5] in ('eod','exit_entry'));canc=sum(1 for r in rows if r[5]=='cancelled')
+    op=sum(1 for r in rows if r[5] in ('open','activated','halted'))
+    tot=[f'التوصيات: {len(rows)}',f'✅ أهداف {w}',f'❌ وقف {l}']
+    if eod:tot.append(f'🔔 آخر اليوم {eod}')
+    if op:tot.append(f'⏳ مفتوحة {op}')
+    if canc:tot.append(f'🚫 ملغية {canc}')
+    perf=[]
+    if w+l:perf.append(f'نسبة النجاح {round(w/(w+l)*100)}%')
+    if rets:perf.append(f'إجمالي العائد {sum(rets):+.1f}%');perf.append(f'متوسط التوصية {sum(rets)/len(rets):+.2f}%')
+    txt=note+head+'\n\n'+'\n'.join(lines)+'\n\n'+' | '.join(tot)+('\n'+' | '.join(perf) if perf else '')
+    if op:txt+='\n(العائد محسوب على اللي خلصت بس — المفتوحة لسه ما اتحسبتش)'
+    return txt[:4000],kb
+
+
 _HOLD_CHECK=[0.0]
 
 
@@ -1694,7 +1760,7 @@ def admin_menu():
             [{'text':'📣 رسالة جماعية','callback_data':'adm:bcast'}],
             [{'text':'📄 ملف العملاء','callback_data':'adm:csv'},{'text':'📬 حالة الرسائل','callback_data':'adm:queue'}],
             [{'text':'📊 تقرير التوصيات (إكسيل)','callback_data':'adm:sigrep'},{'text':'📋 تقرير التجربة النهارده','callback_data':'adm:trialday'}],
-            [{'text':'🎁 التجارب الجديدة النهارده','callback_data':'adm:newtrials'}],
+            [{'text':'📈 ملخص توصيات النهارده','callback_data':'adm:today'},{'text':'🎁 التجارب الجديدة النهارده','callback_data':'adm:newtrials'}],
             [{'text':'❓ كل الأوامر','callback_data':'adm:help'},{'text':'🟢 العملاء الأونلاين','callback_data':'adm:online'}]]
 
 
@@ -2026,6 +2092,7 @@ ADMIN_HELP=('📖 أوامر الإدارة (كلها موجودة كأزرار 
             '/month ID [شهور] — تفعيل/تجديد الاشتراك الشهري\n'
             '/period ID من لحد — اشتراك لفترة محددة (التواريخ YYYY-MM-DD)\n'
             '/fix السهم السعر [YYYY-MM-DD] — تصحيح سعر إغلاق توصية اتقفلت على سعر غلط\n'
+            '/day [YYYY-MM-DD] — ملخص توصيات اليوم وأداءها لحد دلوقتي (من غير تاريخ = النهارده)\n'
             '/online — عدد العملاء الأونلاين دلوقتي (اللي استخدموا البوت آخر 5 دقايق) وتفاصيلهم\n'
             '/newtrials [YYYY-MM-DD] — عدد التجارب الجديدة النهارده لحد دلوقتي (بتوقيت القاهرة)\n'
             '/trialday [YYYY-MM-DD] — تقرير عملاء التجربة ليوم: كل عميل أخد كام توصية ونتيجة يومه (بيتبعت لوحده 4:20 بعد القفلة)\n'
@@ -2058,6 +2125,12 @@ def admin_callback(uid,data):
         if len(p)>2:return online_details(ONLINE_MIN if p[2]=='d' else 60)
         return online_text()
     if a=='newtrials':send(uid,new_trials_text());return None
+    if a=='today':
+        if len(p)>3 and p[2]=='prev':
+            with Session() as db:d=_last_signal_day(db,p[3])
+            if not d:return 'مفيش أيام توصيات قبل كده.',[[{'text':'🏠 القائمة','callback_data':'adm:menu'}]]
+            return day_summary(d)
+        return day_summary(p[2] if len(p)>2 and re.fullmatch(r'\d{4}-\d{2}-\d{2}',p[2]) else None)
     if a=='trres':
         d=int(p[2]) if len(p)>2 and p[2].isdigit() else 0
         trial_results_send_all(uid,d or None);return None
@@ -2337,6 +2410,10 @@ def process(update):
                      +'.\nكل عميل بياخدها مرة واحدة بس. أكمّل؟',
                  [[{'text':'✅ ابعت','callback_data':f'adm:trres:{days or 0}'},{'text':'❌ إلغاء','callback_data':'adm:cancel'}]])
             return
+        if uid in ADMINS and cmd in ('/day','/summary'):
+            p=text.split()
+            d=p[1] if len(p)>1 and re.fullmatch(r'\d{4}-\d{2}-\d{2}',p[1]) else None
+            t,kb=day_summary(d);send(uid,t,kb);return
         if uid in ADMINS and cmd in ('/volatility','/vol'):
             p=text.split()[1:]
             lv=next((x for x in p if x in VOL_LEVELS),None)
