@@ -2160,6 +2160,7 @@ ADMIN_HELP=('📖 أوامر الإدارة (كلها موجودة كأزرار 
             '/month ID [شهور] — تفعيل/تجديد الاشتراك الشهري\n'
             '/period ID من لحد — اشتراك لفترة محددة (التواريخ YYYY-MM-DD)\n'
             '/fix السهم السعر [YYYY-MM-DD] — تصحيح سعر إغلاق توصية اتقفلت على سعر غلط\n'
+            '/syncprofile — يحدّث وصف البوت وأوامره على تيليجرام ويبعتلك النتيجة\n'
             '/day [YYYY-MM-DD] — ملخص توصيات اليوم وأداءها لحد دلوقتي (من غير تاريخ = النهارده)\n'
             '/online — عدد العملاء الأونلاين دلوقتي (اللي استخدموا البوت آخر 5 دقايق) وتفاصيلهم\n'
             '/newtrials [YYYY-MM-DD] — عدد التجارب الجديدة النهارده لحد دلوقتي (بتوقيت القاهرة)\n'
@@ -2478,6 +2479,10 @@ def process(update):
                      +'.\nكل عميل بياخدها مرة واحدة بس. أكمّل؟',
                  [[{'text':'✅ ابعت','callback_data':f'adm:trres:{days or 0}'},{'text':'❌ إلغاء','callback_data':'adm:cancel'}]])
             return
+        if uid in ADMINS and cmd=='/syncprofile':
+            import threading
+            send(uid,'⏳ بيحدّث وصف البوت وأوامره... هيوصلك تقرير لما يخلص.')
+            threading.Thread(target=sync_bot_profile,args=(uid,),daemon=True).start();return
         if uid in ADMINS and cmd in ('/day','/summary'):
             p=text.split()
             d=p[1] if len(p)>1 and re.fullmatch(r'\d{4}-\d{2}-\d{2}',p[1]) else None
@@ -2906,25 +2911,50 @@ def _deliver_loop():
         time.sleep(0.3 if n else 1.0)
 
 
+
+def _tg_retry_after(e):
+    m=re.search(r"retry_after['\"]?\s*[:=]\s*(\d+)",str(e))
+    return int(m.group(1)) if m else None
+
+
+def sync_bot_profile(report_to=None):
+    """وصف البوت والوصف القصير والأوامر بكل لغة: بيقارن باللي على تيليجرام ويغيّر المختلف بس،
+    كل طلب لوحده (لو واحد فشل الباقي يكمل)، ولو تيليجرام قال «استنى» بيستنى ويحاول تاني."""
+    res=[]
+    def do(method,payload,get=None,field=None):
+        lc=payload.get('language_code') or 'default'
+        for attempt in range(4):
+            try:
+                if get:
+                    cur=call(get,{k:v for k,v in payload.items() if k=='language_code'}) or {}
+                    if cur.get(field)==payload[field]:res.append(f'✔️ {method} [{lc}] زي ما هو');return
+                call(method,payload);res.append(f'✅ {method} [{lc}] اتحدث');return
+            except Exception as e:
+                ra=_tg_retry_after(e)
+                if ra and attempt<3:
+                    LOG.warning('%s [%s]: Telegram says wait %ss',method,lc,ra);time.sleep(min(ra,3600)+1);continue
+                LOG.warning('%s [%s] failed: %s',method,lc,str(e)[:200]);res.append(f'❌ {method} [{lc}]: {str(e)[:120]}');return
+    do('setChatMenuButton',{'menu_button':{'type':'commands'}})
+    langs=((None,'en'),('ar',None),('fa','fa'),('es','es'),('ru','ru')) if UI_LANG_AUTO else tuple((c,None) for c in (None,'ar','fa','es','ru'))
+    for code,lang in langs:
+        x={'language_code':code} if code else {}
+        desc=i18n_ui.DESCRIPTION[lang] if lang else BOT_DESCRIPTION
+        short=i18n_ui.SHORT_DESCRIPTION[lang] if lang else BOT_SHORT_DESCRIPTION
+        cmds=i18n_ui.commands(BOT_COMMANDS,lang) if lang else BOT_COMMANDS
+        do('setMyDescription',{'description':desc,**x},'getMyDescription','description')
+        do('setMyShortDescription',{'short_description':short,**x},'getMyShortDescription','short_description')
+        do('setMyCommands',{'commands':cmds,**x})
+    LOG.warning('bot profile sync: %s',' | '.join(res))
+    if report_to:
+        try:send(report_to,'🔄 تحديث وصف البوت وأوامره:\n'+'\n'.join(res))
+        except Exception:pass
+    return res
+
 def main():
+    import threading
     if not os.getenv('CUSTOMER_BOT_TOKEN'):raise RuntimeError('Set CUSTOMER_BOT_TOKEN')
     call('deleteWebhook',{'drop_pending_updates':False})
-    try:
-        call('setChatMenuButton',{'menu_button':{'type':'commands'}})
-        if UI_LANG_AUTO:
-            # من غير لغة = أي لغة تانية ← إنجليزي، والعربي والفارسي والإسباني والروسي كل واحد بلغته
-            for code,lang in ((None,'en'),('ar',None),('fa','fa'),('es','es'),('ru','ru')):
-                x={'language_code':code} if code else {}
-                call('setMyCommands',{'commands':i18n_ui.commands(BOT_COMMANDS,lang) if lang else BOT_COMMANDS,**x})
-                call('setMyDescription',{'description':i18n_ui.DESCRIPTION[lang] if lang else BOT_DESCRIPTION,**x})
-                call('setMyShortDescription',{'short_description':i18n_ui.SHORT_DESCRIPTION[lang] if lang else BOT_SHORT_DESCRIPTION,**x})
-        else:
-            for code in (None,'ar','fa','es','ru'):     # نشيل أي ترجمة قديمة
-                x={'language_code':code} if code else {}
-                call('setMyCommands',{'commands':BOT_COMMANDS,**x})
-                call('setMyDescription',{'description':BOT_DESCRIPTION,**x})
-                call('setMyShortDescription',{'short_description':BOT_SHORT_DESCRIPTION,**x})
-    except Exception:LOG.exception('Cannot set bot commands')
+    threading.Thread(target=sync_bot_profile,daemon=True,name='profile').start()   # الوصف والأوامر (بيستنى لو تيليجرام قال استنى)
     for a in ADMINS:                        # زرار Menu عند الإدارة: أوامر الإدارة
         try:call('setMyCommands',{'commands':ADMIN_COMMANDS,'scope':{'type':'chat','chat_id':a}})
         except Exception:LOG.warning('admin commands for %s failed',a)
