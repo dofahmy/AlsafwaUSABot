@@ -2944,6 +2944,14 @@ def sync_bot_profile(report_to=None):
         do('setMyDescription',{'description':desc,**x},'getMyDescription','description')
         do('setMyShortDescription',{'short_description':short,**x},'getMyShortDescription','short_description')
         do('setMyCommands',{'commands':cmds,**x})
+    # اللي على تيليجرام فعلًا دلوقتي (سطر التجربة وسطر التذبذب) — علشان نعرف لو القديم من الجهاز ولا من البوت
+    for code in (None,'ar'):
+        try:
+            d=(call('getMyDescription',{'language_code':code} if code else {}) or {}).get('description','')
+            keep=[l for l in d.splitlines() if l.startswith('🎁') or l.startswith('🛡')]
+            res.append(f'📄 على تيليجرام [{code or "default"}]: '+' / '.join(keep))
+        except Exception as e:res.append(f'📄 [{code or "default"}]: {str(e)[:80]}')
+    res.append(f'🗂 i18n_ui: {getattr(i18n_ui,"I18N_VERSION","قديم")} | TRIAL_LEN_DAYS={TRIAL_LEN_DAYS:g}')
     LOG.warning('bot profile sync: %s',' | '.join(res))
     if report_to:
         try:send(report_to,'🔄 تحديث وصف البوت وأوامره:\n'+'\n'.join(res))

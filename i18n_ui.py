@@ -15,6 +15,7 @@
 نصها مترجم ونصها لأ.
 """
 import re
+I18N_VERSION = '2027-01-01 (تجربة أسبوع + التذبذب)'
 import time
 import logging
 
