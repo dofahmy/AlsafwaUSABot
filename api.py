@@ -20,6 +20,16 @@ class Incoming(BaseModel):
     kind:str=Field(pattern='^(open|activated|cancelled|target1|target2|target3|target4|trail|breakeven|stop|eod|eod_rest|notice|exit_plan|exit_entry)$')
     message:str=Field(min_length=1,max_length=3000)
 
+FIRST_PREOPEN=os.getenv('FIRST_PREOPEN','1')!='0'
+
+
+def preopen_signal(signal_id):
+    """التوصية طالعة قبل افتتاح السوق؟ (signal_id = يوم:سهم:ساعة:دقيقة بتوقيت نيويورك)"""
+    p=(signal_id or '').split(':')
+    try:return (int(p[2]),int(p[3]))<(9,30)
+    except (IndexError,ValueError):return False
+
+
 @app.get('/health')
 def health(): return {'ok':True}
 
@@ -39,8 +49,19 @@ def create_event(event:Incoming,x_bridge_key:str|None=Header(None)):
             skip=trial_rotation_skip(db)
             if skip is not None and rotation_exempt(event.message):
                 skip=None               # سهم تحت 1$ في يوم تذبذب متوسط ← لكل مجموعات التجربة
+            # أول توصية لعميل التجربة الجديد لازم تكون توصية قبل الافتتاح (قبل ٩:٣٠ نيويورك):
+            # بعد الافتتاح ← يستنى لأول توصية قبل الافتتاح، وقبل الافتتاح ← تروحله حتى لو مجموعته عليها الدور
+            first=set()
+            if FIRST_PREOPEN:
+                trial=[t for t in ids if is_trial_only(db,t)]
+                if trial:
+                    got=set(db.scalars(select(Delivery.telegram_id).join(Event,Event.id==Delivery.event_id)
+                                       .where(Event.kind=='open',Delivery.telegram_id.in_(trial),Event.id!=row.id)).all())
+                    first={t for t in trial if t not in got}
+                    if first and not preopen_signal(event.signal_id):
+                        ids=[t for t in ids if t not in first];first=set()
             if skip is not None:
-                ids=[t for t in ids if not (trial_group(t)==skip and is_trial_only(db,t))]
+                ids=[t for t in ids if t in first or not (trial_group(t)==skip and is_trial_only(db,t))]
         else:
             ids=db.scalars(select(Delivery.telegram_id).join(Event,Event.id==Delivery.event_id)
                  .where(Event.signal_id==event.signal_id,Event.kind=='open')).all()

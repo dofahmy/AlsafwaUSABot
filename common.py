@@ -161,6 +161,13 @@ class TrialHold(Base):
     trial_ret=Column(Float)                              # إجمالي عائد التوصيات المقفولة في التجربة
     updated_at=Column(DateTime(timezone=True),default=utcnow)
 
+class TrialWindow(Base):
+    """التجربة المجانية بالمدة (قرار ١ يناير ٢٠٢٧): العميل بيستلم التوصيات لحد until."""
+    __tablename__='trial_windows'
+    telegram_id=Column(BigInteger,primary_key=True)
+    started_at=Column(DateTime(timezone=True),default=utcnow)
+    until=Column(DateTime(timezone=True),nullable=False)
+
 class LastSeen(Base):
     """آخر مرة العميل كتب أو داس زرار في البوت (تيليجرام مش بيدّي للبوت حالة الأونلاين نفسها)."""
     __tablename__='last_seen'
@@ -171,7 +178,37 @@ class LastSeen(Base):
 Base.metadata.create_all(engine)
 
 TRIAL_MIN_RETURN=float(os.getenv('TRIAL_MIN_RETURN','30'))   # ٠ = التجربة تخلص بالـ٥ نجاحات بس
-TRIAL_WINS=int(os.getenv('TRIAL_WINS','5'))        # التجربة المجانية = عدد التوصيات الناجحة
+TRIAL_WINS=int(os.getenv('TRIAL_WINS','5'))        # التجربة المجانية = عدد التوصيات الناجحة (لو TRIAL_LEN_DAYS = 0)
+# التجربة المجانية بالمدة: عدد الأيام من التفعيل (٠ = النظام القديم: ٥ نجاحات + لحد ما العائد يوصل TRIAL_MIN_RETURN)
+TRIAL_LEN_DAYS=float(os.getenv('TRIAL_LEN_DAYS','7'))
+
+
+def trial_until(db, tid):
+    """نهاية التجربة بالمدة (aware) أو None."""
+    w=db.get(TrialWindow,tid)
+    if not w or not w.until:return None
+    return w.until if w.until.tzinfo else w.until.replace(tzinfo=timezone.utc)
+
+
+def trial_clock_start(now=None):
+    """الأسبوع بيتحسب من أول توصيات قبل الافتتاح اللي هتوصل العميل: لو انضم قبل ٩:٣٠ نيويورك في يوم شغل ← من دلوقتي،
+    وإلا ← من ٧ الصبح نيويورك أول يوم شغل بعده (لأن أول توصية ليه لازم تكون قبل الافتتاح)."""
+    from zoneinfo import ZoneInfo
+    NY=ZoneInfo('America/New_York')
+    now=now or utcnow();ny=now.astimezone(NY)
+    if ny.weekday()<5 and (ny.hour,ny.minute)<(9,30):return now
+    d=ny.date()+timedelta(days=1)
+    while d.weekday()>=5:d+=timedelta(days=1)
+    return datetime(d.year,d.month,d.day,7,0,tzinfo=NY).astimezone(timezone.utc)
+
+
+def set_trial_window(db, tid, days=None):
+    """تبدأ/تتجدد التجربة بالمدة: من أول توصيات قبل الافتتاح (والعميل بيقدر يفتح البوت من دلوقتي)."""
+    days=TRIAL_LEN_DAYS if days is None else days
+    now=trial_clock_start();w=db.get(TrialWindow,tid)
+    if w:w.started_at=now;w.until=now+timedelta(days=days)
+    else:db.add(TrialWindow(telegram_id=tid,started_at=now,until=now+timedelta(days=days)))
+    db.flush()
 PACKAGE_SIZE=int(os.getenv('PACKAGE_SIZE','10'))   # كل باقة = ١٠ توصيات
 
 
@@ -276,7 +313,10 @@ def eligible(db, tid):
     if monthly_until(db,tid):return True
     c=db.get(Credit,tid)
     if not c:return False
-    if c.balance>0 or (c.mode=='trial' and c.trial_wins<TRIAL_WINS):return True
+    if c.balance>0:return True
+    if c.mode=='trial' and TRIAL_LEN_DAYS>0:
+        u=trial_until(db,tid);return bool(u and u>utcnow())
+    if c.mode=='trial' and c.trial_wins<TRIAL_WINS:return True
     if c.mode=='trial' and TRIAL_MIN_RETURN>0:
         h=db.get(TrialHold,tid)
         return bool(h and h.hold)
@@ -356,6 +396,7 @@ def start_trial(db, customer):
     c=credit(db,customer.telegram_id)
     c.mode='trial';c.trial_wins=0;c.updated_at=utcnow()
     customer.trial_used=True;customer.status='active'
+    if TRIAL_LEN_DAYS>0:set_trial_window(db,customer.telegram_id)
 
 
 def apply_signal_event(db, kind, signal_id, recipients):
@@ -383,7 +424,7 @@ def apply_signal_event(db, kind, signal_id, recipients):
             if not charged and c.mode=='trial' and _ledger(db,tid,signal_id,'trial_win',0):
                 c.trial_wins+=1
                 # النجاح الخامس: التجربة بتكمّل لحد ما إجمالي العائد يوصل TRIAL_MIN_RETURN٪ (مرة واحدة بس لكل عميل)
-                if c.trial_wins>=TRIAL_WINS and TRIAL_MIN_RETURN>0 and not db.get(TrialHold,tid):
+                if c.trial_wins>=TRIAL_WINS and TRIAL_MIN_RETURN>0 and TRIAL_LEN_DAYS<=0 and not db.get(TrialHold,tid):
                     db.add(TrialHold(telegram_id=tid,hold=True,updated_at=utcnow()));db.flush()
         c.updated_at=utcnow()
     return low
@@ -445,3 +486,20 @@ def queue_recent_closed(db, telegram_id, limit=4):
         db.add(HistoricalDelivery(telegram_id=telegram_id,signal_id=sid,payload=content))
         added+=1
     return added
+
+
+def migrate_trial_windows():
+    """مرة عند التشغيل (لما التجربة بالمدة): عملاء التجربة اللي مالهمش مدة —
+    اللي لسه في التجربة بالنظام القديم ياخدوا المدة كاملة من دلوقتي، واللي خلصت تجربتهم تفضل خالصة."""
+    if TRIAL_LEN_DAYS<=0:return 0,0
+    now=utcnow();on=off=0
+    with Session.begin() as db:
+        have=set(db.scalars(select(TrialWindow.telegram_id)).all())
+        holds={h.telegram_id:h.hold for h in db.scalars(select(TrialHold)).all()}
+        for c in db.scalars(select(Credit).where(Credit.mode=='trial')).all():
+            if c.telegram_id in have:continue
+            still=c.trial_wins<TRIAL_WINS or (TRIAL_MIN_RETURN>0 and holds.get(c.telegram_id))
+            db.add(TrialWindow(telegram_id=c.telegram_id,started_at=now,until=now+timedelta(days=TRIAL_LEN_DAYS) if still else now))
+            if still:on+=1
+            else:off+=1
+    return on,off

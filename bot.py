@@ -2,10 +2,11 @@
 import os, re, time, json, logging
 from datetime import datetime, timezone
 from sqlalchemy import select
+from common import trial_until as trial_window_until
 from common import (LastSeen, grant_period, Session, CustomerInfo, BLOCK_MARKS, mark_blocked, unmark_blocked, blocked_ids, Customer, Request, Event, Delivery, HistoricalDelivery, PremarketPost, queue_recent_closed,
                     grant, active, utcnow, Credit, credit, eligible, start_trial, add_credits, has_purchased, TRIAL_WINS, PACKAGE_SIZE,
                     TrialPhone, CreditLedger, ExpertRequest, MonthlySub, monthly_until, grant_month, stop_month,
-                    TrialHold, TRIAL_MIN_RETURN, release_trial_hold)
+                    TrialHold, TRIAL_MIN_RETURN, release_trial_hold, TRIAL_LEN_DAYS, TrialWindow, set_trial_window, migrate_trial_windows)
 from telegram_api import call,send,send_photo,send_document,send_markup
 from i18n_signals import localize
 import i18n_ui
@@ -102,7 +103,11 @@ TRIAL_EXTEND_TEXT='🎁 هل تريد تمديد تجربتك المجانية؟
 TRIAL_EXTEND_BTN='💬 طلب تمديد التجربة'
 TRIAL_REOPEN_TEXT=('🎁 هدية من بوت الصفوة: لاحظنا أن نتائج التوصيات خلال تجربتك المجانية لم تكن بالمستوى الذي نطمح إليه، '
                    'لذلك أعدنا فتح تجربتك المجانية.\n'
-                   'ستصلك التوصيات الجديدة هنا فور صدورها حتى يصل إجمالي عائد توصياتك إلى {n}%.')   # السعر بعد الخصم زي ما هو على Whop؛ لو موجود السعر القديم بيتشطب   # قيمة الخصم زي ما هي على Whop (مثلاً 83%)؛ اختياري
+                   'ستصلك التوصيات الجديدة هنا فور صدورها حتى يصل إجمالي عائد توصياتك إلى {n}%.')
+TRIAL_REOPEN_DAYS=float(os.getenv('TRIAL_REOPEN_DAYS',str(TRIAL_LEN_DAYS or 7)))
+TRIAL_REOPEN_TEXT_DAYS=('🎁 هدية من بوت الصفوة: لاحظنا أن نتائج التوصيات خلال تجربتك المجانية لم تكن بالمستوى الذي نطمح إليه، '
+                        'لذلك أعدنا فتح تجربتك المجانية حتى {d}.\n'
+                        'ستصلك التوصيات الجديدة هنا فور صدورها.')   # السعر بعد الخصم زي ما هو على Whop؛ لو موجود السعر القديم بيتشطب   # قيمة الخصم زي ما هي على Whop (مثلاً 83%)؛ اختياري
 
 def send_buy(uid,intro=''):
     url=whop_link(uid)
@@ -159,6 +164,8 @@ BOT_COMMANDS=[
 SUPPORT_USERNAME=os.getenv('SUPPORT_USERNAME','').lstrip('@')
 
 # الكلام اللي بيظهر لأي حد يفتح البوت قبل ما يدوس «ابدأ» (تحت صورة المدخل)
+_TLD=f'{TRIAL_LEN_DAYS:g}'
+TRIAL_LEN_TXT=('أسبوع' if TRIAL_LEN_DAYS==7 else f'{_TLD} أيام')
 BOT_DESCRIPTION="""👑 الصفوة | توصيات لحظية على الأسهم الأمريكية
 
 🎯 توصيات بسعر شراء وأهداف واضحة ووقف خسارة
@@ -168,8 +175,10 @@ BOT_DESCRIPTION="""👑 الصفوة | توصيات لحظية على الأسه
 
 🎁 تجربة مجانية حتى تحقيق 5 توصيات ناجحة
 اضغط «ابدأ» وتبدأ تجربتك المجانية فورًا"""
+if TRIAL_LEN_DAYS>0:BOT_DESCRIPTION=BOT_DESCRIPTION.replace('🎁 تجربة مجانية حتى تحقيق 5 توصيات ناجحة',f'🎁 تجربة مجانية لمدة {TRIAL_LEN_TXT}')
 # السطر اللي بيظهر في صفحة البوت (About) ولما حد يشارك البوت
-BOT_SHORT_DESCRIPTION="توصيات لحظية على الأسهم الأمريكية بأهداف ووقف خسارة واضح — جرّبها مجانًا حتى 5 توصيات ناجحة"   # يوزر حساب خدمة العملاء (اختياري)
+BOT_SHORT_DESCRIPTION="توصيات لحظية على الأسهم الأمريكية بأهداف ووقف خسارة واضح — جرّبها مجانًا حتى 5 توصيات ناجحة"
+if TRIAL_LEN_DAYS>0:BOT_SHORT_DESCRIPTION=BOT_SHORT_DESCRIPTION.replace("حتى 5 توصيات ناجحة",f"لمدة {TRIAL_LEN_TXT}")   # يوزر حساب خدمة العملاء (اختياري)
 
 LANG_AR={'ar':'عربي','en':'إنجليزي','fr':'فرنساوي','de':'ألماني','es':'إسباني','tr':'تركي','fa':'فارسي',
          'ru':'روسي','ur':'أردو','id':'إندونيسي','ms':'ملايو','it':'إيطالي','pt':'برتغالي','hi':'هندي',
@@ -249,7 +258,14 @@ def account(tid):
                    f'{left} أيام' if left<=10 else f'{left} يومًا')
             lines.append(f'📅 الاشتراك الشهري ساري حتى {_fmt_date(mu)} (متبقٍ {dleft})')
         if cr and cr.balance>0:lines.append(f'💳 رصيدك: {_count(cr.balance,"توصية","توصيات")}')
-        if cr and cr.mode=='trial' and cr.trial_wins<TRIAL_WINS and not mu:
+        tu=trial_window_until(db,tid) if TRIAL_LEN_DAYS>0 else None
+        if cr and cr.mode=='trial' and not mu and TRIAL_LEN_DAYS>0:
+            if tu and tu>utcnow():
+                hl=(tu-utcnow()).total_seconds()/3600
+                nd=int((hl+12)//24)
+                dleft=('أقل من يوم' if hl<24 else 'يوم واحد' if nd<=1 else 'يومان' if nd==2 else f'{nd} أيام')
+                lines.append(f'🎁 التجربة المجانية سارية حتى {_fmt_date(tu)} (متبقٍ {dleft})')
+        elif cr and cr.mode=='trial' and cr.trial_wins<TRIAL_WINS and not mu:
             lines.append(f'🎁 التجربة المجانية: {cr.trial_wins} من {TRIAL_WINS} توصيات ناجحة')
         elif cr and cr.mode=='trial' and not mu and eligible(db,tid):
             h=db.get(TrialHold,tid)
@@ -679,19 +695,20 @@ def day_summary(day=None):
             sid=e.signal_id;parts=sid.split(':')
             if len(parts)<4:continue
             m=re.search(r'مستوى (?:التذبذب|المخاطرة): (منخفض|متوسط|مرتفع)',e.payload or '')
-            if m and not lv:lv=m.group(1)
+            if m:lv=m.group(1)                       # مستوى التذبذب بيتحدث خلال اليوم ← آخر توصية
             me=re.search(r'سعر الشراء[^\d\n]{0,12}([\d]+(?:\.[\d]+)?)',e.payload or '')
             _,last,pct=_status(db,sid)
             k=last.kind if last else 'open'
+            if k=='open' and '⏳' not in (e.payload or ''):k='activated'   # اتبعتت والسعر عند سعر الشراء ← مفعّلة من الأول
             rows.append((sid,day,parts[1],':'.join(parts[2:4]),me.group(1) if me else '',k,pct))
     kb=[[{'text':'🔄 تحديث','callback_data':f'adm:today:{day}' if day!=today else 'adm:today'},
          {'text':'📅 اليوم اللي قبله','callback_data':f'adm:today:prev:{day}'}],
         [{'text':'🏠 القائمة','callback_data':'adm:menu'}]]
-    head=f'📈 ملخص توصيات {day}'+(' (النهارده)' if day==today else '')+(f' — التذبذب {lv}' if lv else '')
+    head=f'📈 ملخص توصيات {day}'+(' (النهارده)' if day==today else '')+(f' — التذبذب دلوقتي {lv}' if lv and day==today else f' — التذبذب {lv}' if lv else '')
     if not rows:return note+head+'\n\nمفيش توصيات في اليوم ده.',kb
     lines=[]
     for sid,_,sym,tm,entry,k,pct in sorted(rows,key=lambda r:r[3]):
-        st='مستنية التفعيل' if k=='open' else 'اتفعّلت ولسه مفتوحة' if k=='activated' else RES_AR.get(k,k)
+        st='مستنية التفعيل' if k=='open' else 'مفتوحة' if k=='activated' else RES_AR.get(k,k)
         if k=='target1':st+=' — والباقي لسه مفتوح'
         lines.append(f"{DAY_ICON.get(k,'•')} {tm} {sym} ({entry}) — {st}"+(f' {pct:+.1f}%' if pct is not None else ''))
     w,l,rets=_sig_totals(rows)
@@ -714,6 +731,7 @@ _HOLD_CHECK=[0.0]
 
 def release_trial_holds(force=False):
     """كل ٥ دقايق: اللي في «التجربة الممتدة» (عدّوا الـ٥ نجاحات) ← لو إجمالي العائد وصل TRIAL_MIN_RETURN٪ التجربة تخلص."""
+    if TRIAL_LEN_DAYS>0:return
     if not force and time.time()-_HOLD_CHECK[0]<300:return
     _HOLD_CHECK[0]=time.time()
     with Session.begin() as db:
@@ -968,7 +986,8 @@ def trial_day_report(admin,day=None,auto=False):
             else:
                 stm=stn.strftime('%H:%M') if stn.strftime('%Y-%m-%d')==day else '00:00'
                 mine=[tm for _,tm,gs,_ in per_sig if tm>=stm and g in gs]
-                why=('بدأ بعد آخر توصية' if last_sig and stm>last_sig else
+                why=('بدأ بعد الافتتاح — أول توصية ليه مع توصيات قبل الافتتاح' if FIRST_PREOPEN and stm>='09:30' else
+                     'بدأ بعد آخر توصية' if last_sig and stm>last_sig else
                      'ما طلعتش توصية لمجموعته بعد ما بدأ' if not mine else
                      f'⚠️ كان في التجربة وما وصلهوش {len(mine)} توصية')
             none_rows.append([t,('@'+c.username) if c and c.username else '',
@@ -1119,7 +1138,8 @@ def send_customers(admin):
                          'مشترك' if grp[tid]=='paid' else 'في التجربة',
                          cr.balance if cr else 0,
                          mu.astimezone(NY).strftime('%Y-%m-%d %H:%M') if mu else '',
-                         f'{cr.trial_wins}/{TRIAL_WINS}' if cr and cr.mode=='trial' else '',
+                         ((lambda u:('حتى '+u.astimezone(NY).strftime('%Y-%m-%d')) if u else '')(trial_window_until(db,tid)) if TRIAL_LEN_DAYS>0
+                          else f'{cr.trial_wins}/{TRIAL_WINS}') if cr and cr.mode=='trial' else '',
                          trial_group(tid)+1 if grp[tid]=='trial' else '',
                          'نعم' if tid in bought else '',
                          c.created_at.astimezone(NY).strftime('%Y-%m-%d') if c and c.created_at else ''])
@@ -1547,6 +1567,11 @@ def start_trial_now(tid):
 WELCOME_TRIAL=(f'أهلًا بك في الصفوة 👑\n'
                f'🎁 تم تفعيل تجربتك المجانية تلقائيًا: ستصلك مجموعة من توصياتنا اليومية هنا فور صدورها حتى تحقيق {TRIAL_WINS} توصيات ناجحة '
                '(التوصية الناجحة = وصلت للهدف الأول).')
+FIRST_PREOPEN=os.getenv('FIRST_PREOPEN','1')!='0'
+PREOPEN_NOTE='\n⏰ تبدأ توصياتك مع أول توصيات قبل افتتاح السوق الأمريكي، ومن هناك تبدأ مدة التجربة.' if FIRST_PREOPEN else ''
+if TRIAL_LEN_DAYS>0:
+    WELCOME_TRIAL=(f'أهلًا بك في الصفوة 👑\n'
+                   f'🎁 تم تفعيل تجربتك المجانية تلقائيًا لمدة {TRIAL_LEN_TXT}: ستصلك مجموعة من توصياتنا اليومية هنا فور صدورها.'+PREOPEN_NOTE)
 
 
 def sample_harvest():
@@ -1581,13 +1606,43 @@ def sample_harvest():
     return '📊 حصاد بعض توصيات بوت الصفوة للسوق الأمريكي\n\n'+'\n'.join(lines)
 
 
+AR_WDAYS=['الاثنين','الثلاثاء','الأربعاء','الخميس','الجمعة','السبت','الأحد']
+
+
+def _fmt_wdate(d):
+    return AR_WDAYS[d.astimezone(NY).weekday()]+' '+_fmt_date(d)
+
+
+def trial_dates_lines(tid):
+    """سطور مدة التجربة للعميل: تبدأ إمتى، وتنتهي إمتى، وأول توصية هتوصله إمتى."""
+    if TRIAL_LEN_DAYS<=0:return ''
+    with Session() as db:
+        w=db.get(TrialWindow,tid)
+    if not w:return ''
+    st=w.started_at if w.started_at.tzinfo else w.started_at.replace(tzinfo=timezone.utc)
+    en=w.until if w.until.tzinfo else w.until.replace(tzinfo=timezone.utc)
+    lines=[f'📅 تبدأ: {_fmt_wdate(st)}'+(' (قبل افتتاح السوق الأمريكي)' if FIRST_PREOPEN else ''),f'📅 تنتهي: {_fmt_wdate(en)}']
+    if st>utcnow()+timedelta(minutes=5):
+        lines.append(f'⏳ ستصلك أول توصية يوم {_fmt_wdate(st)} مع توصيات ما قبل افتتاح السوق الأمريكي.')
+    else:
+        lines.append('ستصلك التوصيات الجديدة هنا فور صدورها.')
+    return '\n'.join(lines)
+
+
+def trial_welcome(tid):
+    if TRIAL_LEN_DAYS<=0:return WELCOME_TRIAL
+    d=trial_dates_lines(tid)
+    return (f'أهلًا بك في الصفوة 👑\n🎁 تم تفعيل تجربتك المجانية لمدة {TRIAL_LEN_TXT}، وستصلك مجموعة من توصياتنا اليومية هنا.'
+            +('\n'+d if d else ''))
+
+
 def welcome_new(tid):
     """أول دخول: الحصاد الأول، ورسالة تفعيل التجربة في الآخر علشان تبقى قدام العميل."""
     try:
         h=sample_harvest()
         if h:send(tid,h)
     except Exception:LOG.exception('sample harvest failed')
-    send(tid,WELCOME_TRIAL,MAIN_MENU)
+    send(tid,trial_welcome(tid),MAIN_MENU)
 
 
 def backfill_trials():
@@ -1621,6 +1676,10 @@ def auto_trial(tid,phone=''):
         db.add(req)
     who,_=_who(tid)
     _notify_admins(f'🎁 تم تفعيل تجربة مجانية تلقائيًا\nالعميل: {who}\nالـ ID: {tid}\nالرقم: +{phone}',tid=tid)
+    if TRIAL_LEN_DAYS>0:
+        d=trial_dates_lines(tid)
+        return (f'🎉 تم تفعيل تجربتك المجانية لمدة {TRIAL_LEN_TXT}، وستصلك مجموعة من توصياتنا اليومية هنا.'
+                +('\n'+d if d else '')+'\nوبعد انتهاء التجربة يمكنك الاشتراك من «💳 اشترك الآن».')
     return (f'🎉 تم تفعيل التجربة المجانية: ستصلك مجموعة من توصياتنا اليومية حتى تحقيق {TRIAL_WINS} توصيات ناجحة '
             '(التوصية الناجحة = وصلت للهدف الأول).\n'
             'ستصلك التوصيات الجديدة هنا فور صدورها.\n'
@@ -1777,6 +1836,7 @@ def _ack(payload):
 
 def _ok_bulk(tid,c,mon,hold):
     """نفس eligible() بالظبط بس من بيانات متحمّلة مرة واحدة."""
+    if TRIAL_LEN_DAYS>0:return tid in mon or bool(c and (c.balance>0 or (c.mode=='trial' and tid in hold)))
     return tid in mon or bool(c and (c.balance>0 or (c.mode=='trial' and (c.trial_wins<TRIAL_WINS or tid in hold))))
 
 
@@ -1788,6 +1848,12 @@ def _bulk_state(db):
         u=m.until if m.until.tzinfo else m.until.replace(tzinfo=timezone.utc)
         st=m.started_at and (m.started_at if m.started_at.tzinfo else m.started_at.replace(tzinfo=timezone.utc))
         if u>now and not (st and st>now):mon.add(m.telegram_id)
+    if TRIAL_LEN_DAYS>0:     # التجربة بالمدة: hold = اللي مدة تجربتهم لسه سارية
+        hold=set()
+        for w in db.scalars(select(TrialWindow)).all():
+            u=w.until if w.until.tzinfo else w.until.replace(tzinfo=timezone.utc)
+            if u>now:hold.add(w.telegram_id)
+        return cr,mon,hold
     hold=set(db.scalars(select(TrialHold.telegram_id).where(TrialHold.hold==True)).all()) if TRIAL_MIN_RETURN>0 else set()
     return cr,mon,hold
 
@@ -1915,12 +1981,14 @@ def admin_card(admin,tid):
         mu=monthly_until(db,tid)
         blocked=tid in blocked_ids(db)
         joined=c.created_at.astimezone(NY).strftime('%Y-%m-%d') if c.created_at else '—'
+        tu=trial_window_until(db,tid) if TRIAL_LEN_DAYS>0 else None
     lines=[f'👤 {d["name"] or "بدون اسم"}',
            f'الـ ID: {tid}',
            f'اسم المستخدم: {"@"+d["username"] if d["username"] else "—"}',
            f'الحالة: {GROUP_ICON[g]} {GROUPS[g]}'+(' — 🚫 حاظر البوت' if blocked else ''),
            f'الاشتراك الشهري: {"حتى "+_fmt_date(mu) if mu else "—"}',
            f'رصيد التوصيات: {cr.balance if cr else 0}',
+           (f'التجربة: حتى {_fmt_date(tu)}' if tu else 'التجربة: —') if TRIAL_LEN_DAYS>0 and cr and cr.mode=='trial' else
            f'التجربة: {cr.trial_wins}/{TRIAL_WINS}' if cr and cr.mode=='trial' else 'التجربة: —',
            f'عرض تمديد الأسبوع: {week_offer_status(tid) or "ما اتبعتش"}',
            f'الرقم: {"+"+d["phone"] if d["phone"] else "—"}',
@@ -2451,14 +2519,21 @@ def process(update):
             for tid,r in picked:
                 with Session.begin() as db:
                     if not _ledger(db,tid,'trial_reopen','trial_reopen',0):continue
-                    h=db.get(TrialHold,tid)
-                    if h:h.hold=True;h.trial_ret=round(r,2);h.updated_at=utcnow()
-                    else:db.add(TrialHold(telegram_id=tid,hold=True,trial_ret=round(r,2),updated_at=utcnow()))
+                    if TRIAL_LEN_DAYS>0:set_trial_window(db,tid,TRIAL_REOPEN_DAYS)
+                    else:
+                        h=db.get(TrialHold,tid)
+                        if h:h.hold=True;h.trial_ret=round(r,2);h.updated_at=utcnow()
+                        else:db.add(TrialHold(telegram_id=tid,hold=True,trial_ret=round(r,2),updated_at=utcnow()))
                     c=db.get(Customer,tid)
                     if c:c.status='active'
                 try:set_expired_commands(tid,False)
                 except Exception:pass
-                try:send(tid,TRIAL_REOPEN_TEXT.format(n=f'{TRIAL_MIN_RETURN or lim:g}'),MAIN_MENU);done.append(tid)
+                try:
+                    if TRIAL_LEN_DAYS>0:
+                        with Session() as db:tu=trial_window_until(db,tid)
+                        send(tid,TRIAL_REOPEN_TEXT_DAYS.format(d=_fmt_date(tu)),MAIN_MENU)
+                    else:send(tid,TRIAL_REOPEN_TEXT.format(n=f'{TRIAL_MIN_RETURN or lim:g}'),MAIN_MENU)
+                    done.append(tid)
                 except Exception:LOG.warning('trial reopen msg to %s failed',tid)
                 time.sleep(0.05)
             send(uid,f'🎁 اتفتحت تجربة إضافية لـ {len(picked)} عميل، والرسالة وصلت لـ {len(done)}.');return
@@ -2853,6 +2928,10 @@ def main():
     for a in ADMINS:                        # زرار Menu عند الإدارة: أوامر الإدارة
         try:call('setMyCommands',{'commands':ADMIN_COMMANDS,'scope':{'type':'chat','chat_id':a}})
         except Exception:LOG.warning('admin commands for %s failed',a)
+    try:
+        on,off=migrate_trial_windows()
+        if on or off:LOG.warning('Trial windows: %s still in trial got %s days, %s already ended',on,TRIAL_LEN_DAYS,off)
+    except Exception:LOG.exception('trial windows migration failed')
     try:backfill_trials()
     except Exception:LOG.exception('backfill trials failed')
     import threading
