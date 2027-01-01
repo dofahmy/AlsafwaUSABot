@@ -2492,7 +2492,9 @@ def process(update):
                      f'💳 مشتركين: {c["paid"]} (الأسبوع بيتضاف على اشتراكهم)\n'
                      f'🎁 في التجربة: {c["trial"]} (الأسبوع بيتضاف على آخر تجربتهم)\n'
                      f'⛔ منتهي: {c["expired"]} (تجربة أسبوع من أول توصيات قبل الافتتاح)\n'
-                     'والحاظرين البوت مش محسوبين. كل عميل بياخدها مرة واحدة بس. أكمّل؟',
+                     f'🚫 حاظرين البوت ومش هتوصلهم: {gift_targets.blocked}\n'
+                     f'(نفس عملاء قائمة «اختاري المجموعة» = {len(tg)+gift_targets.blocked} من غير «🆕 جديد»)\n'
+                     'كل عميل بياخدها مرة واحدة بس. أكمّل؟',
                  [[{'text':'✅ ابعت','callback_data':'adm:gift:go'},{'text':'❌ إلغاء','callback_data':'adm:cancel'}]])
             return
         if uid in ADMINS and cmd=='/syncprofile':
@@ -2938,10 +2940,12 @@ _GIFT_RUNNING=[False]
 def gift_targets():
     """كل العملاء (مشتركين + تجربة + منتهي) اللي ما خدوش الهدية قبل كده، من غير الحاظرين والإدارة. {tid: مجموعته}"""
     with Session() as db:
-        grp=_all_groups(db)
+        grp=_all_groups(db);old=_old_trials(db,grp)      # نفس عملاء شاشة «اختاري المجموعة» بالظبط
         done=set(db.scalars(select(CreditLedger.telegram_id).where(CreditLedger.kind=='gift',CreditLedger.ref==GIFT_REF)).all())
         blocked=blocked_ids(db)
-    return {t:g for t,g in grp.items() if g in ('paid','trial','expired') and t not in done and t not in blocked and t not in ADMINS}
+    base={t:g for t,g in grp.items() if g in ('paid','trial','expired') and t not in ADMINS and t not in old and t not in done}
+    gift_targets.blocked=sum(1 for t in base if t in blocked)
+    return {t:g for t,g in base.items() if t not in blocked}
 
 
 def gift_apply(tid,g):
