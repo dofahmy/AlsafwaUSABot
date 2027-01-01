@@ -436,7 +436,8 @@ def send_trial_offer(tid):
     from common import _ledger
     with Session.begin() as db:
         again=db.scalar(select(CreditLedger.id).where(CreditLedger.telegram_id==tid,CreditLedger.kind=='trial_reopen'))
-        ref='trial_offer:2' if again else 'trial_offer'      # بعد التجربة الإضافية: الرسالة بتتبعت تاني مرة واحدة
+        gift=db.scalar(select(CreditLedger.id).where(CreditLedger.telegram_id==tid,CreditLedger.kind=='gift',CreditLedger.ref==GIFT_REF))
+        ref=f'trial_offer:{GIFT_REF}' if gift else 'trial_offer:2' if again else 'trial_offer'   # بعد التجربة الإضافية أو الهدية: الرسالة بتتبعت تاني مرة واحدة
         if not _ledger(db,tid,ref,'trial_offer',0):return False
     try:
         msg,sm=trial_result_message(tid)
@@ -2160,6 +2161,7 @@ ADMIN_HELP=('📖 أوامر الإدارة (كلها موجودة كأزرار 
             '/month ID [شهور] — تفعيل/تجديد الاشتراك الشهري\n'
             '/period ID من لحد — اشتراك لفترة محددة (التواريخ YYYY-MM-DD)\n'
             '/fix السهم السعر [YYYY-MM-DD] — تصحيح سعر إغلاق توصية اتقفلت على سعر غلط\n'
+            '/gift2027 — هدية السنة الجديدة: أسبوع مجاني لكل العملاء (بتأكيد)\n'
             '/syncprofile — يحدّث وصف البوت وأوامره على تيليجرام ويبعتلك النتيجة\n'
             '/day [YYYY-MM-DD] — ملخص توصيات اليوم وأداءها لحد دلوقتي (من غير تاريخ = النهارده)\n'
             '/online — عدد العملاء الأونلاين دلوقتي (اللي استخدموا البوت آخر 5 دقايق) وتفاصيلهم\n'
@@ -2200,6 +2202,8 @@ def admin_callback(uid,data):
             if not d:return 'مفيش أيام توصيات قبل كده.',[[{'text':'🏠 القائمة','callback_data':'adm:menu'}]]
             return day_summary(d)
         return day_summary(p[2] if len(p)>2 and re.fullmatch(r'\d{4}-\d{2}-\d{2}',p[2]) else None)
+    if a=='gift':
+        send(uid,'⏳ بيبعت الهدية في الخلفية... هيوصلك تقرير لما يخلص.');gift_send_all(uid);return None
     if a=='trres':
         d=int(p[2]) if len(p)>2 and p[2].isdigit() else 0
         trial_results_send_all(uid,d or None);return None
@@ -2478,6 +2482,18 @@ def process(update):
                      +(f' (تجربتهم خلصت في آخر {days} يوم)' if days else ' (كل اللي تجربتهم خلصت وما اشتروش)')
                      +'.\nكل عميل بياخدها مرة واحدة بس. أكمّل؟',
                  [[{'text':'✅ ابعت','callback_data':f'adm:trres:{days or 0}'},{'text':'❌ إلغاء','callback_data':'adm:cancel'}]])
+            return
+        if uid in ADMINS and cmd in ('/gift2027','/gift'):
+            tg=gift_targets()
+            if not tg:send(uid,'كل العملاء خدوا الهدية قبل كده.');return
+            from collections import Counter
+            c=Counter(tg.values())
+            send(uid,f'🎁 هدية السنة الجديدة: أسبوع مجاني لـ {len(tg)} عميل\n'
+                     f'💳 مشتركين: {c["paid"]} (الأسبوع بيتضاف على اشتراكهم)\n'
+                     f'🎁 في التجربة: {c["trial"]} (الأسبوع بيتضاف على آخر تجربتهم)\n'
+                     f'⛔ منتهي: {c["expired"]} (تجربة أسبوع من أول توصيات قبل الافتتاح)\n'
+                     'والحاظرين البوت مش محسوبين. كل عميل بياخدها مرة واحدة بس. أكمّل؟',
+                 [[{'text':'✅ ابعت','callback_data':'adm:gift:go'},{'text':'❌ إلغاء','callback_data':'adm:cancel'}]])
             return
         if uid in ADMINS and cmd=='/syncprofile':
             import threading
@@ -2911,6 +2927,86 @@ def _deliver_loop():
         time.sleep(0.3 if n else 1.0)
 
 
+
+
+GIFT_REF=os.getenv('GIFT_REF','gift2027')
+GIFT_DAYS=float(os.getenv('GIFT_DAYS','7'))
+GIFT_HEAD='🎉 كل عام وأنت بخير!'
+_GIFT_RUNNING=[False]
+
+
+def gift_targets():
+    """كل العملاء (مشتركين + تجربة + منتهي) اللي ما خدوش الهدية قبل كده، من غير الحاظرين والإدارة. {tid: مجموعته}"""
+    with Session() as db:
+        grp=_all_groups(db)
+        done=set(db.scalars(select(CreditLedger.telegram_id).where(CreditLedger.kind=='gift',CreditLedger.ref==GIFT_REF)).all())
+        blocked=blocked_ids(db)
+    return {t:g for t,g in grp.items() if g in ('paid','trial','expired') and t not in done and t not in blocked and t not in ADMINS}
+
+
+def gift_apply(tid,g):
+    """يضيف الأسبوع للعميل ويرجّع نص رسالته (أو None لو اتعملت قبل كده)."""
+    from common import _ledger, trial_clock_start, grant_days
+    with Session.begin() as db:
+        if g=='paid':
+            if db.scalar(select(CreditLedger.id).where(CreditLedger.telegram_id==tid,CreditLedger.kind=='gift',CreditLedger.ref==GIFT_REF)):return None
+            u=grant_days(db,tid,GIFT_REF,GIFT_DAYS,'gift')
+            return (f'{GIFT_HEAD}\nبمناسبة العام الجديد 2027، أضفنا إلى اشتراكك أسبوعًا مجانيًا 🎁\n'
+                    f'📅 اشتراكك الآن ساري حتى {_fmt_wdate(u)}.')
+        if not _ledger(db,tid,GIFT_REF,'gift',0):return None
+        c=credit(db,tid)
+        if c.balance<=0:c.mode='trial'
+        c.updated_at=utcnow()
+        now=utcnow();start=trial_clock_start()
+        w=db.get(TrialWindow,tid)
+        cur=(w.until if w.until.tzinfo else w.until.replace(tzinfo=timezone.utc)) if w and w.until else None
+        if cur and cur>now:        # لسه في التجربة ← الأسبوع بيتضاف على آخرها
+            w.until=cur+timedelta(days=GIFT_DAYS);ext=True
+        else:
+            if w:w.started_at=start;w.until=start+timedelta(days=GIFT_DAYS)
+            else:db.add(TrialWindow(telegram_id=tid,started_at=start,until=start+timedelta(days=GIFT_DAYS)))
+            ext=False
+        cu=db.get(Customer,tid)
+        if cu:cu.status='active'
+        db.flush()
+        w=db.get(TrialWindow,tid)
+        en=w.until if w.until.tzinfo else w.until.replace(tzinfo=timezone.utc)
+        st=w.started_at if w.started_at.tzinfo else w.started_at.replace(tzinfo=timezone.utc)
+    head=f'{GIFT_HEAD}\nبمناسبة العام الجديد 2027، أهديناك أسبوعًا مجانيًا من توصيات بوت الصفوة 🎁\n'
+    if ext:return head+f'📅 أصبحت تجربتك المجانية سارية حتى {_fmt_wdate(en)}.'
+    lines=[f'📅 تبدأ: {_fmt_wdate(st)}'+(' (قبل افتتاح السوق الأمريكي)' if FIRST_PREOPEN else ''),f'📅 تنتهي: {_fmt_wdate(en)}']
+    if st>utcnow()+timedelta(minutes=5):lines.append(f'⏳ ستصلك أول توصية يوم {_fmt_wdate(st)} مع توصيات ما قبل افتتاح السوق الأمريكي.')
+    return head+'\n'.join(lines)
+
+
+def gift_send_all(admin):
+    if _GIFT_RUNNING[0]:send(admin,'⏳ الإرسال شغال بالفعل، استني لما يخلص.');return
+    tg=gift_targets()
+    def run():
+        _GIFT_RUNNING[0]=True;ok=fail=blocked=0;by={'paid':0,'trial':0,'expired':0}
+        try:
+            for tid,g in tg.items():
+                try:
+                    msg=gift_apply(tid,g)
+                    if not msg:continue
+                    by[g]+=1
+                    try:set_expired_commands(tid,False)
+                    except Exception:pass
+                    _RATE.wait()
+                    send(tid,msg,MAIN_MENU);ok+=1
+                except Exception as e:
+                    if any(m in str(e) for m in BLOCK_MARKS):
+                        blocked+=1
+                        try:mark_blocked(tid)
+                        except Exception:pass
+                    else:fail+=1;LOG.warning('gift to %s failed: %s',tid,str(e)[:120])
+        finally:
+            _GIFT_RUNNING[0]=False
+        send(admin,f'🎁 هدية السنة الجديدة خلصت:\n✅ وصلت لـ {ok} عميل\n'
+                   f'   مشتركين {by["paid"]} | تجربة {by["trial"]} | منتهي {by["expired"]}\n'
+                   f'🚫 حاظرين البوت: {blocked}\n❌ فشل: {fail}')
+    import threading
+    threading.Thread(target=run,daemon=True,name='gift').start()
 
 def _tg_retry_after(e):
     m=re.search(r"retry_after['\"]?\s*[:=]\s*(\d+)",str(e))

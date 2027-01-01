@@ -52,6 +52,10 @@ def create_event(event:Incoming,x_bridge_key:str|None=Header(None)):
             # أول توصية لعميل التجربة الجديد لازم تكون توصية قبل الافتتاح (قبل ٩:٣٠ نيويورك):
             # بعد الافتتاح ← يستنى لأول توصية قبل الافتتاح، وقبل الافتتاح ← تروحله حتى لو مجموعته عليها الدور
             first=set()
+            # عميل تجربة مدته لسه ما بدأتش (هتبدأ مع أول توصيات قبل الافتتاح) ← ما ياخدش توصيات لسه
+            from common import TrialWindow
+            later=set(db.scalars(select(TrialWindow.telegram_id).where(TrialWindow.started_at>utcnow())).all())
+            if later:ids=[t for t in ids if not (t in later and is_trial_only(db,t))]
             if FIRST_PREOPEN:
                 trial=[t for t in ids if is_trial_only(db,t)]
                 if trial:
